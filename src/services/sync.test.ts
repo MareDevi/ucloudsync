@@ -27,6 +27,7 @@ import type {
 } from "../types/ucloud";
 import { CryptoHelper } from "../utils/crypto";
 import {
+	type AssignmentRow,
 	htmlToMarkdown,
 	SyncError,
 	type SyncedTaskRow,
@@ -53,7 +54,9 @@ CREATE TABLE IF NOT EXISTS users (
 	ticktick_enabled INTEGER DEFAULT 1,
 	ketangpai_token TEXT,
 	ketangpai_uid TEXT,
-	ketangpai_enabled INTEGER DEFAULT 0
+	ketangpai_enabled INTEGER DEFAULT 0,
+	ics_token TEXT,
+	ics_enabled INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS synced_tasks (
 	source TEXT NOT NULL,
@@ -69,7 +72,20 @@ CREATE TABLE IF NOT EXISTS synced_tasks (
 	last_synced_at INTEGER DEFAULT (strftime('%s', 'now')),
 	PRIMARY KEY (source, activity_id, user_id),
 	FOREIGN KEY (user_id) REFERENCES users(id)
-)`,
+);
+CREATE TABLE IF NOT EXISTS assignments (
+	source TEXT NOT NULL,
+	activity_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	title TEXT NOT NULL,
+	content TEXT,
+	due_date TEXT,
+	source_status INTEGER DEFAULT 0,
+	updated_at INTEGER DEFAULT (strftime('%s', 'now')),
+	PRIMARY KEY (source, activity_id, user_id),
+	FOREIGN KEY (user_id) REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS idx_assignments_user_status ON assignments(user_id, source_status)`,
 ];
 
 const cryptoHelper = new CryptoHelper("sync-test-secret");
@@ -83,6 +99,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+	await env.DB.prepare("DELETE FROM assignments").run();
 	await env.DB.prepare("DELETE FROM synced_tasks").run();
 	await env.DB.prepare("DELETE FROM users").run();
 });
@@ -108,13 +125,15 @@ async function insertUser(
 		ucloud_enabled: 1,
 		ketangpai_enabled: 0,
 		ticktick_enabled: 1,
+		ics_token: null,
+		ics_enabled: 0,
 		last_sync_time: 0,
 	};
 	const user: UserRow = { ...defaults, ...overrides };
 
 	await env.DB.prepare(
-		`INSERT INTO users (id, ucloud_account, ucloud_password, ucloud_access_token, ucloud_refresh_token, ucloud_user_id, ketangpai_token, ketangpai_uid, ticktick_access_token, ticktick_project_id, ticktick_reminders, ucloud_enabled, ketangpai_enabled, ticktick_enabled, last_sync_time)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO users (id, ucloud_account, ucloud_password, ucloud_access_token, ucloud_refresh_token, ucloud_user_id, ketangpai_token, ketangpai_uid, ticktick_access_token, ticktick_project_id, ticktick_reminders, ucloud_enabled, ketangpai_enabled, ticktick_enabled, ics_token, ics_enabled, last_sync_time)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 		.bind(
 			user.id,
@@ -131,6 +150,8 @@ async function insertUser(
 			user.ucloud_enabled,
 			user.ketangpai_enabled,
 			user.ticktick_enabled,
+			user.ics_token ?? null,
+			user.ics_enabled ?? 0,
 			user.last_sync_time,
 		)
 		.run();
@@ -184,6 +205,18 @@ function getSyncedTask(
 	)
 		.bind(source, activityId, userId)
 		.first<SyncedTaskRow>();
+}
+
+function getAssignment(
+	source: AssignmentRow["source"],
+	activityId: string,
+	userId: string,
+): Promise<AssignmentRow | null> {
+	return env.DB.prepare(
+		"SELECT * FROM assignments WHERE source = ? AND activity_id = ? AND user_id = ?",
+	)
+		.bind(source, activityId, userId)
+		.first<AssignmentRow>();
 }
 
 function mockProjectData(tasks: TickTickTask[] = [], projectId = "project-1") {
@@ -351,6 +384,30 @@ describe("sync eligibility", () => {
 			skipped: 0,
 		});
 		expect(getProjectWithData).not.toHaveBeenCalled();
+	});
+
+	it("includes ICS-only users and excludes users without a ready target", async () => {
+		await insertUser({ id: "ticktick-only" });
+		await insertUser({
+			id: "ics-only",
+			ticktick_access_token: null,
+			ticktick_project_id: null,
+			ticktick_enabled: 0,
+			ics_token: "ics-token",
+			ics_enabled: 1,
+		});
+		await insertUser({
+			id: "no-target",
+			ticktick_access_token: null,
+			ticktick_project_id: null,
+			ticktick_enabled: 0,
+			ics_token: null,
+			ics_enabled: 0,
+		});
+
+		const ids = await newService().listSyncUserIds();
+
+		expect(ids.sort()).toEqual(["ics-only", "ticktick-only"]);
 	});
 });
 
@@ -889,6 +946,307 @@ describe("retry semantics", () => {
 
 		expect(error).toBeInstanceOf(SyncError);
 		expect((error as SyncError).retryable).toBe(false);
+	});
+});
+
+describe("ICS-only sync", () => {
+	it("syncs UCloud assignments without touching TickTick", async () => {
+		const user = await insertUser({
+			id: "ics-ucloud",
+			ticktick_access_token: null,
+			ticktick_project_id: null,
+			ticktick_enabled: 0,
+			ics_token: "ics-token",
+			ics_enabled: 1,
+		});
+
+		const getProjectWithData = vi.spyOn(
+			TickTickClient.prototype,
+			"getProjectWithData",
+		);
+		const createTask = vi.spyOn(TickTickClient.prototype, "createTask");
+		const completeTask = vi.spyOn(TickTickClient.prototype, "completeTask");
+		const getUndoneList = vi
+			.spyOn(UcloudClient.prototype, "getUndoneList")
+			.mockResolvedValue(ucloudUndoneData([ucloudItem("a1")]));
+		const getUndoneDetail = vi
+			.spyOn(UcloudClient.prototype, "getUndoneDetail")
+			.mockResolvedValue(
+				ucloudDetail({
+					assignmentTitle: "作业1",
+					assignmentContent: "<p>内容</p>",
+				}),
+			);
+
+		const first = await newService().syncUser(user);
+
+		expect(first).toEqual({
+			synced: 1,
+			updated: 0,
+			completed: 0,
+			skipped: 0,
+		});
+		expect(getProjectWithData).not.toHaveBeenCalled();
+		expect(createTask).not.toHaveBeenCalled();
+		expect(getUndoneDetail).toHaveBeenCalledTimes(1);
+
+		const assignment = await getAssignment("ucloud", "a1", user.id);
+		expect(assignment).toMatchObject({
+			title: "[UCloud] 作业1",
+			content: "内容",
+			due_date: "2026-01-01T10:00:00+0800",
+			source_status: 0,
+		});
+
+		// Second unchanged sync skips the N+1 detail call via the cache.
+		getUndoneDetail.mockClear();
+		const second = await newService().syncUser(user);
+
+		expect(second).toEqual({
+			synced: 0,
+			updated: 0,
+			completed: 0,
+			skipped: 1,
+		});
+		expect(getUndoneDetail).not.toHaveBeenCalled();
+		expect(getUndoneList).toHaveBeenCalledTimes(2);
+
+		// Completed on UCloud: the neutral row is marked without TickTick.
+		getUndoneList.mockResolvedValue(ucloudUndoneData([]));
+		getUndoneDetail.mockResolvedValue(ucloudDetail({ status: 2 }));
+
+		const third = await newService().syncUser(user);
+
+		expect(third.completed).toBe(1);
+		expect(completeTask).not.toHaveBeenCalled();
+		const completedAssignment = await getAssignment("ucloud", "a1", user.id);
+		expect(completedAssignment?.source_status).toBe(2);
+	});
+
+	it("syncs Ketangpai assignments across pages without touching TickTick", async () => {
+		const user = await insertUser({
+			id: "ics-kp",
+			ucloud_enabled: 0,
+			ketangpai_enabled: 1,
+			ketangpai_token: "kp-token",
+			ticktick_access_token: null,
+			ticktick_project_id: null,
+			ticktick_enabled: 0,
+			ics_token: "ics-token",
+			ics_enabled: 1,
+		});
+
+		const getProjectWithData = vi.spyOn(
+			TickTickClient.prototype,
+			"getProjectWithData",
+		);
+		const createTask = vi.spyOn(TickTickClient.prototype, "createTask");
+		vi.spyOn(KetangpaiClient.prototype, "getUserInfo").mockResolvedValue(
+			kpUserInfo(),
+		);
+		vi.spyOn(KetangpaiClient.prototype, "getTodoList")
+			.mockResolvedValueOnce(
+				kpTodoList(
+					[kpItem({ id: "kp-1", contenttitle: "作业A", endtime: "0" })],
+					2,
+					1,
+				),
+			)
+			.mockResolvedValueOnce(
+				kpTodoList(
+					[
+						kpItem({
+							id: "kp-2",
+							contenttitle: "作业B",
+							endtime: "1767225600",
+						}),
+					],
+					2,
+					2,
+				),
+			);
+
+		const result = await newService().syncUser(user);
+
+		expect(result).toEqual({
+			synced: 2,
+			updated: 0,
+			completed: 0,
+			skipped: 0,
+		});
+		expect(getProjectWithData).not.toHaveBeenCalled();
+		expect(createTask).not.toHaveBeenCalled();
+
+		const firstAssignment = await getAssignment("ketangpai", "kp-1", user.id);
+		expect(firstAssignment).toMatchObject({
+			title: "[课堂派][课程] 作业A",
+			content: "desc",
+			due_date: null,
+			source_status: 0,
+		});
+		const secondAssignment = await getAssignment("ketangpai", "kp-2", user.id);
+		expect(secondAssignment?.due_date).toBe("2026-01-01T08:00:00+0800");
+	});
+
+	it("updates and completes Ketangpai assignments from the neutral cache", async () => {
+		const user = await insertUser({
+			id: "ics-kp-complete",
+			ucloud_enabled: 0,
+			ketangpai_enabled: 1,
+			ketangpai_token: "kp-token",
+			ticktick_access_token: null,
+			ticktick_project_id: null,
+			ticktick_enabled: 0,
+			ics_token: "ics-token",
+			ics_enabled: 1,
+		});
+
+		vi.spyOn(KetangpaiClient.prototype, "getUserInfo").mockResolvedValue(
+			kpUserInfo(),
+		);
+		const getTodoList = vi
+			.spyOn(KetangpaiClient.prototype, "getTodoList")
+			.mockResolvedValue(
+				kpTodoList([kpItem({ id: "kp-1", contenttitle: "作业A" })], 1, 1),
+			);
+
+		const first = await newService().syncUser(user);
+		expect(first.synced).toBe(1);
+
+		getTodoList.mockResolvedValue(
+			kpTodoList([kpItem({ id: "kp-1", contenttitle: "作业A改" })], 1, 1),
+		);
+		const second = await newService().syncUser(user);
+		expect(second).toEqual({
+			synced: 0,
+			updated: 1,
+			completed: 0,
+			skipped: 0,
+		});
+		const updated = await getAssignment("ketangpai", "kp-1", user.id);
+		expect(updated?.title).toBe("[课堂派][课程] 作业A改");
+
+		// Completed: the item disappeared from a fully fetched todo list.
+		getTodoList.mockResolvedValue(kpTodoList([], 1, 1));
+		const third = await newService().syncUser(user);
+		expect(third.completed).toBe(1);
+		const completed = await getAssignment("ketangpai", "kp-1", user.id);
+		expect(completed?.source_status).toBe(2);
+
+		// A truncated todo list must never mark assignments completed.
+		await env.DB.prepare(
+			"UPDATE assignments SET source_status = 0 WHERE source = 'ketangpai' AND activity_id = ? AND user_id = ?",
+		)
+			.bind("kp-1", user.id)
+			.run();
+		getTodoList.mockImplementation(async (page) =>
+			kpTodoList([kpItem({ id: `other-${page ?? 1}` })], 25, page ?? 1),
+		);
+		const truncated = await newService().syncUser(user);
+		expect(truncated.completed).toBe(0);
+		const stillOpen = await getAssignment("ketangpai", "kp-1", user.id);
+		expect(stillOpen?.source_status).toBe(0);
+	});
+});
+
+describe("dual target sync", () => {
+	it("writes both synced_tasks and assignments for new UCloud items", async () => {
+		const user = await insertUser({
+			id: "dual-new",
+			ics_token: "ics-token",
+			ics_enabled: 1,
+		});
+		mockProjectData([]);
+		vi.spyOn(UcloudClient.prototype, "getUndoneList").mockResolvedValue(
+			ucloudUndoneData([ucloudItem("a1")]),
+		);
+		vi.spyOn(UcloudClient.prototype, "getUndoneDetail").mockResolvedValue(
+			ucloudDetail(),
+		);
+		const createTask = vi
+			.spyOn(TickTickClient.prototype, "createTask")
+			.mockResolvedValue({
+				id: "tt-new",
+				projectId: "project-1",
+				title: "[UCloud] 作业1",
+			});
+
+		const result = await newService().syncUser(user);
+
+		expect(result.synced).toBe(1);
+		expect(createTask).toHaveBeenCalledTimes(1);
+		const synced = await getSyncedTask("ucloud", "a1", user.id);
+		expect(synced?.ticktick_task_id).toBe("tt-new");
+		const assignment = await getAssignment("ucloud", "a1", user.id);
+		expect(assignment).toMatchObject({
+			title: "[UCloud] 作业1",
+			source_status: 0,
+		});
+	});
+
+	it("backfills assignments for existing tasks and never recreates completed ones", async () => {
+		const user = await insertUser({
+			id: "dual-backfill",
+			ics_token: "ics-token",
+			ics_enabled: 1,
+		});
+		await insertSyncedTask({
+			source: "ucloud",
+			activity_id: "a1",
+			ticktick_task_id: "tt-1",
+			user_id: user.id,
+			title: "[UCloud] 作业1",
+			due_date: "2026-01-01T10:00:00+0800",
+		});
+		await insertSyncedTask({
+			source: "ucloud",
+			activity_id: "a2",
+			ticktick_task_id: "tt-2",
+			user_id: user.id,
+			title: "[UCloud] 作业2",
+		});
+
+		mockProjectData([
+			{ id: "tt-1", projectId: "project-1", title: "[UCloud] 作业1" },
+		]);
+		vi.spyOn(UcloudClient.prototype, "getUndoneList").mockResolvedValue(
+			ucloudUndoneData([
+				ucloudItem("a1"),
+				ucloudItem("a2", { activityName: "作业2" }),
+			]),
+		);
+		const getUndoneDetail = vi
+			.spyOn(UcloudClient.prototype, "getUndoneDetail")
+			.mockImplementation(async (activityId) =>
+				ucloudDetail({
+					assignmentTitle: activityId === "a1" ? "作业1" : "作业2",
+				}),
+			);
+		const createTask = vi.spyOn(TickTickClient.prototype, "createTask");
+		const updateTask = vi.spyOn(TickTickClient.prototype, "updateTask");
+
+		const result = await newService().syncUser(user);
+
+		expect(result).toEqual({
+			synced: 0,
+			updated: 0,
+			completed: 0,
+			skipped: 2,
+		});
+		expect(createTask).not.toHaveBeenCalled();
+		expect(updateTask).not.toHaveBeenCalled();
+		expect(getUndoneDetail).toHaveBeenCalledTimes(2);
+
+		const backfilled = await getAssignment("ucloud", "a1", user.id);
+		expect(backfilled).toMatchObject({
+			title: "[UCloud] 作业1",
+			due_date: "2026-01-01T10:00:00+0800",
+			source_status: 0,
+		});
+		const completedAssignment = await getAssignment("ucloud", "a2", user.id);
+		expect(completedAssignment?.title).toBe("[UCloud] 作业2");
+		const completedRecord = await getSyncedTask("ucloud", "a2", user.id);
+		expect(completedRecord?.ticktick_status).toBe(2);
 	});
 });
 
