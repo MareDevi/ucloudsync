@@ -1,12 +1,15 @@
 const BEIJING_OFFSET = "+08:00";
 const TIMEZONE_SUFFIX = /(?:Z|[+-]\d{2}:?\d{2})$/i;
 const DATE_TIME_PARTS =
-	/^(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2}:\d{2}(?:\.\d+)?)(.*)$/;
-const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+	/^(\d{4})-(\d{1,2})-(\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?(.*)$/;
+const DATE_ONLY = /^(\d{4})-(\d{1,2})-(\d{1,2})$/;
+
+const pad2 = (value: string) => value.padStart(2, "0");
 
 /**
- * Parse a date string from UCloud (typically "yyyy-MM-dd HH:mm:ss" in CST)
- * and return a Date object, or null when the input is missing or invalid.
+ * Parse a date string from UCloud (typically "yyyy-MM-dd HH:mm" or
+ * "yyyy-MM-dd HH:mm:ss" in CST) and return a Date object, or null when the
+ * input is missing or invalid.
  */
 export function parseUcloudDate(
 	dateStr: string | null | undefined,
@@ -21,18 +24,21 @@ export function parseUcloudDate(
 
 	const parts = normalized.match(DATE_TIME_PARTS);
 	if (parts) {
-		const [, datePart, timePart, suffix] = parts;
-		normalized = `${datePart}T${timePart}${suffix.trim()}`;
+		const [, year, month, day, hour, minute, second, suffix] = parts;
+		const timePart = `${pad2(hour)}:${minute}:${second ?? "00"}`;
+		normalized = `${year}-${pad2(month)}-${pad2(day)}T${timePart}${suffix.trim()}`;
+	} else {
+		const dateOnlyMatch = normalized.match(DATE_ONLY);
+		if (dateOnlyMatch) {
+			const [, year, month, day] = dateOnlyMatch;
+			normalized = `${year}-${pad2(month)}-${pad2(day)}T00:00:00${BEIJING_OFFSET}`;
+		}
 	}
 
 	// UCloud dates are in CST (Beijing Time, UTC+8). If the string carries no
 	// timezone indicator, append +08:00 instead of relying on host timezone.
-	if (!TIMEZONE_SUFFIX.test(normalized)) {
-		if (parts) {
-			normalized += BEIJING_OFFSET;
-		} else if (DATE_ONLY.test(normalized)) {
-			normalized += `T00:00:00${BEIJING_OFFSET}`;
-		}
+	if (parts && !TIMEZONE_SUFFIX.test(normalized)) {
+		normalized += BEIJING_OFFSET;
 	}
 
 	const date = new Date(normalized);

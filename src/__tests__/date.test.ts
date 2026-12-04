@@ -10,6 +10,17 @@ describe("parseUcloudDate", () => {
 		expect(date?.toISOString()).toBe("2026-03-15T15:59:59.000Z");
 	});
 
+	it("interprets HH:mm timestamps without seconds as UTC+8 (not UTC)", () => {
+		const date = parseUcloudDate("2026-12-31 23:59");
+
+		expect(date).not.toBeNull();
+		expect(date?.toISOString()).toBe("2026-12-31T15:59:00.000Z");
+		expect(formatTickTickDate(date)).toBe("2026-12-31T23:59:00+0800");
+		expect(parseUcloudDate("2026/1/5 9:05")?.toISOString()).toBe(
+			"2026-01-05T01:05:00.000Z",
+		);
+	});
+
 	it("trims whitespace and accepts slash separators", () => {
 		expect(parseUcloudDate("  2026-03-15 23:59:59  ")?.toISOString()).toBe(
 			"2026-03-15T15:59:59.000Z",
