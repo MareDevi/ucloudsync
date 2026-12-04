@@ -1,5 +1,6 @@
+import type { Context } from "hono";
 import { Hono } from "hono";
-import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
 import { TickTickClient } from "./adapters/ticktick";
 import { KetangpaiClient } from "./clients/ketangpai";
 import { UcloudClient } from "./clients/ucloud";
@@ -20,19 +21,38 @@ type Bindings = {
 	TICKTICK_CLIENT_ID: string;
 	TICKTICK_CLIENT_SECRET: string;
 	TICKTICK_REDIRECT_URI: string;
-	UCLOUD_SECRET?: string; // 用于加密存储密码的密钥
+	UCLOUD_SECRET: string; // 用于加密存储密码和签名 Cookie 的密钥
 };
+
+type AppContext = Context<{ Bindings: Bindings }>;
 
 const app = new Hono<{ Bindings: Bindings }>();
 
+// Mandatory signing/encryption secret; never fall back to another secret.
+const getRequiredSecret = (env: Bindings): string => {
+	const secret = env.UCLOUD_SECRET?.trim();
+	if (!secret) throw new Error("UCLOUD_SECRET environment secret is required");
+	return secret;
+};
+
 // Helper to get CryptoHelper instance
-const getCrypto = (env: Bindings) =>
-	new CryptoHelper(env.UCLOUD_SECRET || env.TICKTICK_CLIENT_SECRET);
+const getCrypto = (env: Bindings) => new CryptoHelper(getRequiredSecret(env));
+
+// Secure cookies need HTTPS; allow plain HTTP for local dev.
+const isSecureRequest = (url: string): boolean =>
+	new URL(url).protocol === "https:";
+
+const getAuthenticatedUserId = async (
+	c: AppContext,
+): Promise<string | null> => {
+	const userId = await getSignedCookie(c, getRequiredSecret(c.env), "userId");
+	return typeof userId === "string" && userId ? userId : null;
+};
 
 // --- Routes ---
 
 app.get("/", async (c) => {
-	const userId = getCookie(c, "userId");
+	const userId = await getAuthenticatedUserId(c);
 	if (userId) return c.redirect("/dashboard");
 	return c.render(<LoginPage />);
 });
@@ -43,59 +63,85 @@ app.post("/login", async (c) => {
 	const ucloudPassword = body.ucloudPassword as string;
 
 	try {
-		// 1. 验证登录
-		await UcloudClient.login(userId, ucloudPassword);
+		// 1. 验证登录并获取 token
+		const userInfo = await UcloudClient.login(userId, ucloudPassword);
 
 		// 2. 加密密码后存储
 		const crypto = getCrypto(c.env);
 		const encryptedPassword = await crypto.encrypt(ucloudPassword);
 
 		await c.env.DB.prepare(
-			"INSERT INTO users (id, ucloud_account, ucloud_password) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET ucloud_password = EXCLUDED.ucloud_password",
+			`INSERT INTO users (id, ucloud_account, ucloud_password, ucloud_access_token, ucloud_refresh_token, ucloud_user_id)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         ucloud_password = EXCLUDED.ucloud_password,
+         ucloud_access_token = EXCLUDED.ucloud_access_token,
+         ucloud_refresh_token = EXCLUDED.ucloud_refresh_token,
+         ucloud_user_id = EXCLUDED.ucloud_user_id,
+         updated_at = (strftime('%s', 'now'))`,
 		)
-			.bind(userId, userId, encryptedPassword)
+			.bind(
+				userId,
+				userId,
+				encryptedPassword,
+				userInfo.access_token,
+				userInfo.refresh_token,
+				userInfo.user_id,
+			)
 			.run();
 
-		// 3. 设置安全 Cookie
-		setCookie(c, "userId", userId, {
+		// 3. 设置签名 Cookie
+		await setSignedCookie(c, "userId", userId, getRequiredSecret(c.env), {
 			maxAge: 60 * 60 * 24 * 30,
 			path: "/",
 			httpOnly: true,
-			secure: true,
+			secure: isSecureRequest(c.req.url),
 			sameSite: "Lax",
 		});
 
 		return c.redirect("/dashboard");
 	} catch (error) {
-		return c.render(
-			<ErrorPage
-				message={
-					error instanceof Error ? error.message : "Invalid UCloud credentials."
-				}
-			/>,
-		);
+		console.error("UCloud login failed:", error);
+		const message =
+			error instanceof Error && error.message.includes("Captcha")
+				? error.message
+				: "Invalid UCloud credentials or login failed.";
+		return c.render(<ErrorPage message={message} title="AUTH FAILED" />);
 	}
 });
 
-app.get("/logout", (c) => {
-	deleteCookie(c, "userId", { path: "/" });
+app.post("/logout", (c) => {
+	deleteCookie(c, "userId", {
+		path: "/",
+		httpOnly: true,
+		secure: isSecureRequest(c.req.url),
+		sameSite: "Lax",
+	});
 	return c.redirect("/");
 });
 
 app.get("/dashboard", async (c) => {
-	const userId = getCookie(c, "userId");
+	const userId = await getAuthenticatedUserId(c);
 	if (!userId) return c.redirect("/");
 
 	const user = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?")
 		.bind(userId)
 		.first<UserRow>();
-	if (!user) return c.redirect("/logout");
+	if (!user) {
+		deleteCookie(c, "userId", {
+			path: "/",
+			httpOnly: true,
+			secure: isSecureRequest(c.req.url),
+			sameSite: "Lax",
+		});
+		return c.redirect("/");
+	}
 
 	return c.render(<DashboardPage user={user} />);
 });
 
 app.get("/dashboard/reselect-project", async (c) => {
-	const userId = getCookie(c, "userId");
+	const userId = await getAuthenticatedUserId(c);
 	if (!userId) return c.redirect("/");
 
 	const user = await c.env.DB.prepare(
@@ -108,14 +154,15 @@ app.get("/dashboard/reselect-project", async (c) => {
 	try {
 		const client = new TickTickClient(user.ticktick_access_token);
 		const projects = await client.getProjects();
-		return c.render(<ProjectSelectPage userId={userId} projects={projects} />);
-	} catch (_e) {
+		return c.render(<ProjectSelectPage projects={projects} />);
+	} catch (e) {
+		console.error("Failed to load TickTick projects:", e);
 		return c.redirect("/oauth/ticktick/login");
 	}
 });
 
 app.get("/dashboard/bind-ketangpai", async (c) => {
-	const userId = getCookie(c, "userId");
+	const userId = await getAuthenticatedUserId(c);
 	if (!userId) return c.redirect("/");
 
 	try {
@@ -124,8 +171,9 @@ app.get("/dashboard/bind-ketangpai", async (c) => {
 			<KetangpaiBindPage qrUrl={qrData.url} codeKey={qrData.code_key} />,
 		);
 	} catch (e) {
+		console.error("Failed to get Ketangpai QR code:", e);
 		return c.render(
-			<ErrorPage message={`Failed to get QR code: ${String(e)}`} />,
+			<ErrorPage message="Failed to get QR code. Please try again." />,
 		);
 	}
 });
@@ -133,10 +181,11 @@ app.get("/dashboard/bind-ketangpai", async (c) => {
 // --- Settings Toggles ---
 
 app.post("/settings/toggle/ucloud", async (c) => {
-	const userId = getCookie(c, "userId");
+	const userId = await getAuthenticatedUserId(c);
 	if (!userId) return c.redirect("/");
 	await c.env.DB.prepare(
-		"UPDATE users SET ucloud_enabled = 1 - ucloud_enabled WHERE id = ?",
+		`UPDATE users SET ucloud_enabled = CASE WHEN ucloud_enabled = 1 THEN 0 ELSE 1 END,
+       updated_at = (strftime('%s', 'now')) WHERE id = ?`,
 	)
 		.bind(userId)
 		.run();
@@ -144,10 +193,11 @@ app.post("/settings/toggle/ucloud", async (c) => {
 });
 
 app.post("/settings/toggle/ketangpai", async (c) => {
-	const userId = getCookie(c, "userId");
+	const userId = await getAuthenticatedUserId(c);
 	if (!userId) return c.redirect("/");
 	await c.env.DB.prepare(
-		"UPDATE users SET ketangpai_enabled = 1 - ketangpai_enabled WHERE id = ?",
+		`UPDATE users SET ketangpai_enabled = CASE WHEN ketangpai_enabled = 1 THEN 0 ELSE 1 END,
+       updated_at = (strftime('%s', 'now')) WHERE id = ?`,
 	)
 		.bind(userId)
 		.run();
@@ -155,10 +205,11 @@ app.post("/settings/toggle/ketangpai", async (c) => {
 });
 
 app.post("/settings/toggle/ticktick", async (c) => {
-	const userId = getCookie(c, "userId");
+	const userId = await getAuthenticatedUserId(c);
 	if (!userId) return c.redirect("/");
 	await c.env.DB.prepare(
-		"UPDATE users SET ticktick_enabled = 1 - ticktick_enabled WHERE id = ?",
+		`UPDATE users SET ticktick_enabled = CASE WHEN ticktick_enabled = 1 THEN 0 ELSE 1 END,
+       updated_at = (strftime('%s', 'now')) WHERE id = ?`,
 	)
 		.bind(userId)
 		.run();
@@ -167,19 +218,63 @@ app.post("/settings/toggle/ticktick", async (c) => {
 
 // --- OAuth Handlers ---
 
-app.get("/oauth/ticktick/login", (c) => {
-	const userId = getCookie(c, "userId");
+app.get("/oauth/ticktick/login", async (c) => {
+	const userId = await getAuthenticatedUserId(c);
 	if (!userId) return c.redirect("/");
 
-	// TODO: 使用随机 state 并存入 KV/Session 以防 CSRF
-	const url = `https://dida365.com/oauth/authorize?client_id=${c.env.TICKTICK_CLIENT_ID}&redirect_uri=${encodeURIComponent(c.env.TICKTICK_REDIRECT_URI)}&response_type=code&scope=tasks:write%20tasks:read&state=${userId}`;
+	const oauthState = crypto.randomUUID();
+	await setSignedCookie(
+		c,
+		"ticktick_oauth_state",
+		oauthState,
+		getRequiredSecret(c.env),
+		{
+			maxAge: 600,
+			path: "/oauth/ticktick",
+			httpOnly: true,
+			secure: isSecureRequest(c.req.url),
+			sameSite: "Lax",
+		},
+	);
+
+	const url = `https://dida365.com/oauth/authorize?client_id=${encodeURIComponent(c.env.TICKTICK_CLIENT_ID)}&redirect_uri=${encodeURIComponent(c.env.TICKTICK_REDIRECT_URI)}&response_type=code&scope=tasks:write%20tasks:read&state=${encodeURIComponent(oauthState)}`;
 	return c.redirect(url);
 });
 
 app.get("/oauth/ticktick/callback", async (c) => {
+	const userId = await getAuthenticatedUserId(c);
+	if (!userId) {
+		return c.html(
+			<ErrorPage message="Session expired. Please log in again before connecting Dida365." />,
+			401,
+		);
+	}
+
 	const code = c.req.query("code");
-	const state = c.req.query("state"); // userId
-	if (!code || !state) return c.json({ error: "Invalid callback" }, 400);
+	const state = c.req.query("state");
+	const expectedState = await getSignedCookie(
+		c,
+		getRequiredSecret(c.env),
+		"ticktick_oauth_state",
+	);
+	deleteCookie(c, "ticktick_oauth_state", {
+		path: "/oauth/ticktick",
+		httpOnly: true,
+		secure: isSecureRequest(c.req.url),
+		sameSite: "Lax",
+	});
+
+	if (
+		!code ||
+		!state ||
+		typeof expectedState !== "string" ||
+		state !== expectedState
+	) {
+		return c.html(
+			<ErrorPage message="Invalid or expired OAuth state. Please try again." />,
+			400,
+		);
+	}
 
 	try {
 		const { access_token } = await TickTickClient.getAccessToken(
@@ -192,22 +287,29 @@ app.get("/oauth/ticktick/callback", async (c) => {
 		const projects = await client.getProjects();
 
 		await c.env.DB.prepare(
-			"UPDATE users SET ticktick_access_token = ? WHERE id = ?",
+			"UPDATE users SET ticktick_access_token = ?, updated_at = (strftime('%s', 'now')) WHERE id = ?",
 		)
-			.bind(access_token, state)
+			.bind(access_token, userId)
 			.run();
-		return c.render(<ProjectSelectPage userId={state} projects={projects} />);
+		return c.render(<ProjectSelectPage projects={projects} />);
 	} catch (e) {
-		return c.text(`Binding failed: ${String(e)}`);
+		console.error("TickTick OAuth binding failed:", e);
+		return c.html(
+			<ErrorPage message="Failed to connect Dida365 account. Please try again." />,
+			500,
+		);
 	}
 });
 
 app.post("/oauth/ticktick/select-project", async (c) => {
+	const userId = await getAuthenticatedUserId(c);
+	if (!userId) return c.redirect("/");
+
 	const body = await c.req.parseBody();
 	await c.env.DB.prepare(
 		"UPDATE users SET ticktick_project_id = ?, updated_at = (strftime('%s', 'now')) WHERE id = ?",
 	)
-		.bind(body.projectId, body.userId)
+		.bind(projectId.trim(), userId)
 		.run();
 	return c.redirect("/dashboard");
 });
@@ -215,7 +317,7 @@ app.post("/oauth/ticktick/select-project", async (c) => {
 // --- API ---
 
 app.get("/api/ketangpai/check-status", async (c) => {
-	const userId = getCookie(c, "userId");
+	const userId = await getAuthenticatedUserId(c);
 	const codeKey = c.req.query("code_key");
 	if (!userId || !codeKey)
 		return c.json({ status: "error", message: "Missing params" }, 400);
@@ -224,7 +326,7 @@ app.get("/api/ketangpai/check-status", async (c) => {
 		const result = await KetangpaiClient.checkWechatCode(codeKey);
 		if (result.token) {
 			await c.env.DB.prepare(
-				"UPDATE users SET ketangpai_token = ?, ketangpai_uid = ?, ketangpai_enabled = 1 WHERE id = ?",
+				"UPDATE users SET ketangpai_token = ?, ketangpai_uid = ?, ketangpai_enabled = 1, updated_at = (strftime('%s', 'now')) WHERE id = ?",
 			)
 				.bind(result.token, result.uid, userId)
 				.run();
@@ -232,25 +334,28 @@ app.get("/api/ketangpai/check-status", async (c) => {
 		}
 		return c.json({ status: "pending" });
 	} catch (e) {
-		return c.json({ status: "error", message: String(e) });
+		console.error("Ketangpai status check failed:", e);
+		return c.json(
+			{ status: "error", message: "Failed to check login status." },
+			500,
+		);
 	}
 });
 
-app.get("/sync", async (c) => {
-	const userId = getCookie(c, "userId");
-	const crypto = getCrypto(c.env);
-	const syncService = new SyncService(c.env.DB, crypto);
+app.post("/sync", async (c) => {
+	const userId = await getAuthenticatedUserId(c);
+	if (!userId) return c.redirect("/");
 
-	if (userId) {
+	const syncService = new SyncService(c.env.DB, getCrypto(c.env));
+	try {
 		const user = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?")
 			.bind(userId)
 			.first<UserRow>();
 		if (user) await syncService.syncUser(user);
-		return c.redirect("/dashboard");
+	} catch (e) {
+		console.error("Manual sync failed:", e);
 	}
-
-	await syncService.syncAll();
-	return c.json({ ok: true });
+	return c.redirect("/dashboard");
 });
 
 export default {
@@ -258,7 +363,7 @@ export default {
 	async scheduled(
 		_controller: ScheduledController,
 		env: Bindings,
-		ctx: ExecutionContext,
+		_ctx: ExecutionContext,
 	) {
 		const crypto = getCrypto(env);
 		const syncService = new SyncService(env.DB, crypto);
@@ -272,18 +377,16 @@ export default {
 		for (let i = 0; i < userIds.length; i += BATCH_SIZE) {
 			const batchMessages = userIds
 				.slice(i, i + BATCH_SIZE)
-				.map((userId) => ({ body: { userId } }));
-			enqueuePromises.push(
-				env.SYNC_QUEUE.sendBatch(batchMessages, { contentType: "json" }),
-			);
+				.map((userId) => ({ body: { userId }, contentType: "json" as const }));
+			enqueuePromises.push(env.SYNC_QUEUE.sendBatch(batchMessages));
 		}
 
-		ctx.waitUntil(
-			Promise.all(enqueuePromises).catch((error) => {
-				console.error("Failed to enqueue scheduled sync batch:", error);
-				throw error;
-			}),
-		);
+		try {
+			await Promise.all(enqueuePromises);
+		} catch (error) {
+			console.error("Failed to enqueue scheduled sync batch:", error);
+			throw error;
+		}
 	},
 	async queue(
 		batch: MessageBatch<SyncQueueMessage>,

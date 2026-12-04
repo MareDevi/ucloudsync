@@ -10,7 +10,7 @@ export const LoginPage = () => (
 			<p className="desc">
 				Enter your BUPT UCloud credentials to manage task synchronization.
 			</p>
-			<form action="/login" method="POST" style={{ marginTop: "30px" }}>
+			<form action="/login" method="post" style={{ marginTop: "30px" }}>
 				<div className="input-group">
 					<input type="text" name="userId" placeholder="STUDENT ID" required />
 				</div>
@@ -42,12 +42,22 @@ export const DashboardPage = ({ user }: { user: UserRow }) => (
 				}}
 			>
 				<h2 style={{ border: "none", padding: 0, margin: 0 }}>[ CONFIG ]</h2>
-				<a
-					href="/logout"
-					style={{ fontSize: "0.7rem", color: "var(--accent)" }}
-				>
-					[ DISCONNECT ]
-				</a>
+				<form action="/logout" method="post" style={{ margin: 0 }}>
+					<button
+						type="submit"
+						style={{
+							background: "none",
+							border: "none",
+							padding: 0,
+							fontFamily: "inherit",
+							fontSize: "0.7rem",
+							color: "var(--accent)",
+							cursor: "pointer",
+						}}
+					>
+						[ DISCONNECT ]
+					</button>
+				</form>
 			</div>
 
 			<div className="status-row">
@@ -55,7 +65,7 @@ export const DashboardPage = ({ user }: { user: UserRow }) => (
 					<div style={{ fontSize: "0.9rem" }}>UCloud Account</div>
 					<div className="desc">{user.id}</div>
 				</div>
-				<form action="/settings/toggle/ucloud" method="POST">
+				<form action="/settings/toggle/ucloud" method="post">
 					<button
 						type="submit"
 						className="btn"
@@ -81,7 +91,7 @@ export const DashboardPage = ({ user }: { user: UserRow }) => (
 					{user.ketangpai_token && (
 						<form
 							action="/settings/toggle/ketangpai"
-							method="POST"
+							method="post"
 							style={{ margin: 0 }}
 						>
 							<button
@@ -127,10 +137,12 @@ export const DashboardPage = ({ user }: { user: UserRow }) => (
 							<div>
 								<div style={{ fontSize: "0.9rem" }}>Dida365 / TickTick</div>
 								<div className="desc">
-									Project: {user.ticktick_project_id || "Inbox"}
+									Project:{" "}
+									{user.ticktick_project_id ||
+										"Not Selected (please select a project to enable sync)"}
 								</div>
 							</div>
-							<form action="/settings/toggle/ticktick" method="POST">
+							<form action="/settings/toggle/ticktick" method="post">
 								<button
 									type="submit"
 									className="btn"
@@ -193,13 +205,15 @@ export const DashboardPage = ({ user }: { user: UserRow }) => (
 							})
 						: "Never"}
 				</div>
-				<a
-					href="/sync"
-					className="btn full"
-					style={{ marginTop: "10px", fontSize: "0.8rem" }}
-				>
-					Force Manual Sync
-				</a>
+				<form action="/sync" method="post" style={{ marginTop: "10px" }}>
+					<button
+						type="submit"
+						className="btn full"
+						style={{ fontSize: "0.8rem" }}
+					>
+						Force Manual Sync
+					</button>
+				</form>
 			</div>
 		</div>
 	</Layout>
@@ -231,14 +245,19 @@ export const KetangpaiBindPage = ({
 					style={{ width: "200px", height: "200px" }}
 				/>
 			</div>
-			<div id="status" className="desc" style={{ marginTop: "20px" }}>
+			<div
+				id="status"
+				data-code-key={codeKey}
+				className="desc"
+				style={{ marginTop: "20px" }}
+			>
 				Waiting for scan...
 			</div>
 			<script
 				dangerouslySetInnerHTML={{
 					__html: `
-                const codeKey = "${codeKey}";
                 const statusDiv = document.getElementById('status');
+                const codeKey = statusDiv?.dataset.codeKey || "";
                 let attempts = 0;
                 const interval = setInterval(async () => {
                     attempts++;
@@ -279,10 +298,8 @@ export const KetangpaiBindPage = ({
 );
 
 export const ProjectSelectPage = ({
-	userId,
 	projects,
 }: {
-	userId: string;
 	projects: TickTickProject[];
 }) => (
 	<Layout title="Select Project">
@@ -293,10 +310,9 @@ export const ProjectSelectPage = ({
 			</p>
 			<form
 				action="/oauth/ticktick/select-project"
-				method="POST"
+				method="post"
 				style={{ marginTop: "20px" }}
 			>
-				<input type="hidden" name="userId" value={userId} />
 				<div
 					style={{
 						maxHeight: "250px",
@@ -344,10 +360,16 @@ export const ProjectSelectPage = ({
 	</Layout>
 );
 
-export const ErrorPage = ({ message }: { message: string }) => (
-	<Layout title="Error">
+export const ErrorPage = ({
+	message,
+	title = "ERROR",
+}: {
+	message: string;
+	title?: string;
+}) => (
+	<Layout title={title}>
 		<div className="card">
-			<h1 style={{ color: "var(--accent)" }}>AUTH FAILED</h1>
+			<h1 style={{ color: "var(--accent)" }}>{title}</h1>
 			<p className="desc">{message}</p>
 			<a href="/" className="btn full">
 				Try Again
