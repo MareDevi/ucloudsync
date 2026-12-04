@@ -6,6 +6,13 @@ import type {
 	KetangpaiUserInfo,
 } from "../types/ketangpai";
 
+export class KetangpaiAuthError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "KetangpaiAuthError";
+	}
+}
+
 export class KetangpaiClient {
 	private readonly baseURL = "https://openapiv5.ketangpai.com";
 	private token: string | null = null;
@@ -70,11 +77,15 @@ export class KetangpaiClient {
 				method: "POST",
 			},
 		);
-		if (res.status === 0) throw new Error(res.message);
+		if (res.status === 0 || !res.data) {
+			throw new KetangpaiAuthError(
+				res.message || "Ketangpai token invalid or expired",
+			);
+		}
 		return res.data;
 	}
 
-	async getTodoList(page = 1, limit = 10): Promise<KetangpaiTodoList> {
+	async getTodoList(page = 1, limit = 50): Promise<KetangpaiTodoList> {
 		const res = await this.request<KetangpaiTodoList>(
 			"/Futurev2/Todo/getTodoList",
 			{
@@ -82,8 +93,13 @@ export class KetangpaiClient {
 				body: JSON.stringify({ page, limit }),
 			},
 		);
-		if (res.status === 0) throw new Error(res.message);
-		return res.data;
+		if (res.status === 0) {
+			if (res.code === 401 || /token|登录|过期|失效/i.test(res.message || "")) {
+				throw new KetangpaiAuthError(res.message || "Ketangpai token expired");
+			}
+			throw new Error(res.message || "Failed to fetch Ketangpai todo list");
+		}
+		return { ...res.data, list: res.data?.list ?? [] };
 	}
 
 	static async getLoginQRCode(): Promise<KetangpaiLoginData> {
@@ -91,6 +107,9 @@ export class KetangpaiClient {
 		const res = await client.request<KetangpaiLoginData>("/wechat/login", {
 			method: "POST",
 		});
+		if (res.status === 0 || !res.data?.url || !res.data?.code_key) {
+			throw new Error(res.message || "Failed to get Ketangpai login QR code");
+		}
 		return res.data;
 	}
 
@@ -110,6 +129,16 @@ export class KetangpaiClient {
 			},
 		);
 
-		return res.data;
+		// status === 0 can mean "not scanned yet" here, so return a safe default
+		// payload instead of throwing.
+		return (
+			res.data ??
+			({
+				otherType: 0,
+				token: "",
+				isenterprise: 0,
+				uid: "",
+			} as KetangpaiCheckCodeData)
+		);
 	}
 }
