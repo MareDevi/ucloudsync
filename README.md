@@ -1,6 +1,9 @@
 # ucloudsync
 
-基于 Cloudflare Workers 的 BUPT UCloud 课程作业同步工具。将 UCloud 中的待办作业自动同步至 Dida365 (TickTick) 指定清单。
+基于 Cloudflare Workers 的 BUPT UCloud & 课堂派课程作业同步工具，将待办作业自动同步至 Dida365 (TickTick) 指定清单。
+
+> [!IMPORTANT]
+> **服务安全升级通知**：本项目已完成安全加固与同步引擎重构并重置了线上数据库。此前使用过的用户请重新登录 UCloud，重新绑定 **Dida365 (TickTick)** 并选择目标清单（如需课堂派请重新扫码绑定）。由于历史同步记录已清空，当前尚未提交的作业会在首次同步时重新创建一次，如清单内已有旧任务手动去重即可；后续在滴答清单中提前完成的任务不会再被重复创建。
 
 ## 核心架构
 
@@ -17,8 +20,8 @@
 
 ## 安全实现
 
-- **密码加密**：用户 UCloud 密码不以明文存储。采用 **AES-GCM (Web Crypto API)** 对密码进行对称加密，加密密钥由环境变量 `UCLOUD_SECRET` 注入。
-- **Cookie 安全**：Session Cookie 强制开启 `HttpOnly`, `Secure`, `SameSite=Lax`。
+- **密码加密**：用户 UCloud 密码不以明文存储。采用基于 SHA-256 密钥派生的 **AES-256-GCM (Web Crypto API)** 对密码进行对称加密，密钥由 Secret `UCLOUD_SECRET` 注入。
+- **会话与 OAuth 安全**：Session Cookie 使用 `UCLOUD_SECRET` 进行 HMAC 签名，开启 `HttpOnly`、`SameSite=Lax` 与 HTTPS 动态 `Secure`；Dida365 OAuth 绑定流程使用随机 `state` 签名 Cookie 防 CSRF，所有写操作与手动同步均要求通过 `POST` + 签名会话鉴权。
 - **认证鲁棒性**：采用 EAFP 风格的 Token 刷新机制，最小化认证重试开销。
 - **Secrets 管理**：`TICKTICK_CLIENT_SECRET` 与 `UCLOUD_SECRET` 属于敏感信息，**禁止**写入 `wrangler.jsonc` 的 `"vars"`，否则 `wrangler types` 会把明文值固化进 `worker-configuration.d.ts`。
 
@@ -110,7 +113,7 @@ openssl rand -hex 16
 
 - **Lint/Format**: 使用 [Biome](https://biomejs.dev/)。执行 `npm run check` 进行代码检查。
 - **Type Safety**: 修改 `wrangler.jsonc` 后需执行 `npm run cf-typegen` 更新 Bindings 类型；执行 `npm run typecheck` 进行 TypeScript 类型检查。
-- **Tests**: 使用 Vitest (`npm test`，等价于 `npx vitest run`)。没有测试文件时可用 `npm test -- --passWithNoTests`。
+- **Tests**: 使用 Vitest (`npm test`，等价于 `npx vitest run`) 运行单元与路由集成测试。
 
 ## License
 
