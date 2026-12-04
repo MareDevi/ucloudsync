@@ -8,6 +8,11 @@ import type { SyncQueueMessage, UserRow } from "./services/sync";
 import { SyncService } from "./services/sync";
 import { CryptoHelper } from "./utils/crypto";
 import {
+	buildCustomReminderTrigger,
+	type ReminderUnit,
+	validateReminderTriggers,
+} from "./utils/reminders";
+import {
 	DashboardPage,
 	ErrorPage,
 	KetangpaiBindPage,
@@ -63,7 +68,7 @@ app.post("/login", async (c) => {
 	const ucloudPassword = body.ucloudPassword;
 	if (!userId || typeof ucloudPassword !== "string" || !ucloudPassword) {
 		return c.html(
-			<ErrorPage message="Student ID and password are required." />,
+			<ErrorPage title="信息不完整" message="请输入学号和密码。" />,
 			400,
 		);
 	}
@@ -110,9 +115,9 @@ app.post("/login", async (c) => {
 		console.error("UCloud login failed:", error);
 		const message =
 			error instanceof Error && error.message.includes("Captcha")
-				? error.message
-				: "Invalid UCloud credentials or login failed.";
-		return c.render(<ErrorPage message={message} title="AUTH FAILED" />);
+				? "登录需要图形验证码，当前环境暂不支持自动验证，请稍后再试。"
+				: "学号或密码错误，或 UCloud 登录失败，请重试。";
+		return c.render(<ErrorPage message={message} title="登录失败" />);
 	}
 });
 
@@ -143,7 +148,13 @@ app.get("/dashboard", async (c) => {
 		return c.redirect("/");
 	}
 
-	return c.render(<DashboardPage user={user} />);
+	const saved = c.req.query("saved");
+	const notice =
+		saved === "reminders"
+			? "提醒设置已保存，将在下次同步时生效；点击下方「立即手动同步」可马上更新现有未完成作业。"
+			: undefined;
+
+	return c.render(<DashboardPage user={user} notice={notice} />);
 });
 
 app.get("/dashboard/reselect-project", async (c) => {
@@ -179,7 +190,12 @@ app.get("/dashboard/bind-ketangpai", async (c) => {
 	} catch (e) {
 		console.error("Failed to get Ketangpai QR code:", e);
 		return c.render(
-			<ErrorPage message="Failed to get QR code. Please try again." />,
+			<ErrorPage
+				title="获取二维码失败"
+				message="暂时无法获取课堂派登录二维码，请稍后重试。"
+				backHref="/dashboard"
+				backLabel="返回控制台"
+			/>,
 		);
 	}
 });
@@ -222,6 +238,90 @@ app.post("/settings/toggle/ticktick", async (c) => {
 	return c.redirect("/dashboard");
 });
 
+app.post("/settings/reminders", async (c) => {
+	const userId = await getAuthenticatedUserId(c);
+	if (!userId) return c.redirect("/");
+
+	const body = await c.req.parseBody({ all: true });
+	const rawField = body.reminders;
+	const rawList: string[] = [];
+
+	if (Array.isArray(rawField)) {
+		for (const item of rawField) {
+			if (typeof item === "string") rawList.push(item);
+		}
+	} else if (typeof rawField === "string") {
+		rawList.push(rawField);
+	}
+
+	const rawCustomValue = Array.isArray(body.customValue)
+		? body.customValue[0]
+		: body.customValue;
+	const rawCustomUnit = Array.isArray(body.customUnit)
+		? body.customUnit[0]
+		: body.customUnit;
+
+	if (typeof rawCustomValue === "string" && rawCustomValue.trim() !== "") {
+		const trimmedValue = rawCustomValue.trim();
+		const parsedValue = /^\d+$/.test(trimmedValue)
+			? Number.parseInt(trimmedValue, 10)
+			: Number.NaN;
+		const unit: ReminderUnit | null =
+			rawCustomUnit === "minutes" ||
+			rawCustomUnit === "hours" ||
+			rawCustomUnit === "days"
+				? rawCustomUnit
+				: null;
+
+		if (!Number.isInteger(parsedValue) || !unit) {
+			return c.html(
+				<ErrorPage
+					title="提醒设置无效"
+					message="自定义提醒时间格式不正确，请输入有效的非负整数并选择时间单位。"
+					backHref="/dashboard"
+					backLabel="返回控制台"
+				/>,
+				400,
+			);
+		}
+
+		const customTrigger = buildCustomReminderTrigger(parsedValue, unit);
+		if (!customTrigger) {
+			return c.html(
+				<ErrorPage
+					title="提醒设置无效"
+					message="自定义提醒时间超出允许范围（最多提前 365 天）。"
+					backHref="/dashboard"
+					backLabel="返回控制台"
+				/>,
+				400,
+			);
+		}
+		rawList.push(customTrigger);
+	}
+
+	const validation = validateReminderTriggers(rawList);
+	if (!validation.ok) {
+		return c.html(
+			<ErrorPage
+				title="提醒设置无效"
+				message={validation.error}
+				backHref="/dashboard"
+				backLabel="返回控制台"
+			/>,
+			400,
+		);
+	}
+
+	await c.env.DB.prepare(
+		"UPDATE users SET ticktick_reminders = ?, updated_at = (strftime('%s', 'now')) WHERE id = ?",
+	)
+		.bind(JSON.stringify(validation.reminders), userId)
+		.run();
+
+	return c.redirect("/dashboard?saved=reminders");
+});
+
 // --- OAuth Handlers ---
 
 app.get("/oauth/ticktick/login", async (c) => {
@@ -251,7 +351,10 @@ app.get("/oauth/ticktick/callback", async (c) => {
 	const userId = await getAuthenticatedUserId(c);
 	if (!userId) {
 		return c.html(
-			<ErrorPage message="Session expired. Please log in again before connecting Dida365." />,
+			<ErrorPage
+				title="登录已过期"
+				message="登录状态已过期，请重新登录后再连接滴答清单。"
+			/>,
 			401,
 		);
 	}
@@ -277,7 +380,12 @@ app.get("/oauth/ticktick/callback", async (c) => {
 		state !== expectedState
 	) {
 		return c.html(
-			<ErrorPage message="Invalid or expired OAuth state. Please try again." />,
+			<ErrorPage
+				title="授权验证失败"
+				message="OAuth 授权状态无效或已过期，请返回后重新连接滴答清单。"
+				backHref="/dashboard"
+				backLabel="返回控制台"
+			/>,
 			400,
 		);
 	}
@@ -301,7 +409,12 @@ app.get("/oauth/ticktick/callback", async (c) => {
 	} catch (e) {
 		console.error("TickTick OAuth binding failed:", e);
 		return c.html(
-			<ErrorPage message="Failed to connect Dida365 account. Please try again." />,
+			<ErrorPage
+				title="连接失败"
+				message="连接滴答清单账号失败，请稍后重试。"
+				backHref="/dashboard"
+				backLabel="返回控制台"
+			/>,
 			500,
 		);
 	}
@@ -314,7 +427,15 @@ app.post("/oauth/ticktick/select-project", async (c) => {
 	const body = await c.req.parseBody();
 	const projectId = body.projectId;
 	if (typeof projectId !== "string" || projectId.trim().length === 0) {
-		return c.html(<ErrorPage message="Please select a valid project." />, 400);
+		return c.html(
+			<ErrorPage
+				title="清单无效"
+				message="请选择一个有效的滴答清单目标清单。"
+				backHref="/dashboard/reselect-project"
+				backLabel="重新选择"
+			/>,
+			400,
+		);
 	}
 
 	await c.env.DB.prepare(

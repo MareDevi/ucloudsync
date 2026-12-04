@@ -10,6 +10,7 @@ import type { TickTickProjectData, TickTickTask } from "../types/ticktick";
 import type { UcloudUndoneData, UcloudUndoneDetailData } from "../types/ucloud";
 import type { CryptoHelper } from "../utils/crypto";
 import { parseKetangpaiDate, parseUcloudDate } from "../utils/date";
+import { parseUserReminders } from "../utils/reminders";
 
 const SYNC_ELIGIBLE_USERS_WHERE =
 	"ticktick_access_token IS NOT NULL AND ticktick_project_id IS NOT NULL AND TRIM(ticktick_project_id) != '' AND ticktick_enabled = 1 AND (ucloud_enabled = 1 OR ketangpai_enabled = 1)";
@@ -40,6 +41,7 @@ export interface UserRow {
 	ketangpai_uid: string | null;
 	ticktick_access_token: string | null;
 	ticktick_project_id: string | null;
+	ticktick_reminders?: string | null;
 	ucloud_enabled: number;
 	ketangpai_enabled: number;
 	ticktick_enabled: number;
@@ -54,6 +56,7 @@ export interface SyncedTaskRow {
 	projectId: string;
 	title: string;
 	due_date: string | null;
+	reminders?: string | null;
 	source_status: number;
 	ticktick_status: number;
 }
@@ -329,6 +332,22 @@ export class SyncService {
 		}
 	}
 
+	private areRemindersSynced(
+		syncedRecord: SyncedTaskRow,
+		dueDate: string | null | undefined,
+		userHasCustomReminders: boolean,
+		desiredRemindersJson: string,
+	): boolean {
+		const stored = syncedRecord.reminders ?? null;
+		if (!dueDate) {
+			return stored === null;
+		}
+		if (!userHasCustomReminders && stored === null) {
+			return true;
+		}
+		return stored === desiredRemindersJson;
+	}
+
 	private async upsertSyncedTask(
 		source: SyncedTaskRow["source"],
 		activityId: string,
@@ -337,16 +356,18 @@ export class SyncService {
 		projectId: string,
 		title: string,
 		dueDate: string | null,
+		reminders: string | null,
 	): Promise<void> {
 		await this.db
 			.prepare(
-				`INSERT INTO synced_tasks (source, activity_id, ticktick_task_id, user_id, projectId, title, due_date, source_status, ticktick_status)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)
+				`INSERT INTO synced_tasks (source, activity_id, ticktick_task_id, user_id, projectId, title, due_date, reminders, source_status, ticktick_status)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
 				 ON CONFLICT(source, activity_id, user_id) DO UPDATE SET
 				 	ticktick_task_id = EXCLUDED.ticktick_task_id,
 				 	projectId = EXCLUDED.projectId,
 				 	title = EXCLUDED.title,
 				 	due_date = EXCLUDED.due_date,
+				 	reminders = EXCLUDED.reminders,
 				 	source_status = 0,
 				 	ticktick_status = 0,
 				 	last_synced_at = (strftime('%s', 'now'))`,
@@ -359,6 +380,7 @@ export class SyncService {
 				projectId,
 				title,
 				dueDate,
+				reminders,
 			)
 			.run();
 	}
@@ -439,6 +461,10 @@ export class SyncService {
 		const ucloudUndoneMap = new Map(
 			undoneData.undoneList.map((t) => [t.activityId, t]),
 		);
+		const userReminders = parseUserReminders(user.ticktick_reminders);
+		const desiredRemindersJson = JSON.stringify(userReminders);
+		const userHasCustomReminders =
+			user.ticktick_reminders !== null && user.ticktick_reminders !== undefined;
 
 		let synced = 0;
 		let updated = 0;
@@ -477,7 +503,13 @@ export class SyncService {
 					if (
 						(syncedRecord.due_date ?? null) === listDueDate &&
 						item.activityName &&
-						syncedRecord.title.endsWith(item.activityName)
+						syncedRecord.title.endsWith(item.activityName) &&
+						this.areRemindersSynced(
+							syncedRecord,
+							listDueDate,
+							userHasCustomReminders,
+							desiredRemindersJson,
+						)
 					) {
 						skipped++;
 						continue;
@@ -494,13 +526,21 @@ export class SyncService {
 					parseUcloudDate(detail.assignmentEndTime || item.endTime),
 				);
 				const markdownContent = htmlToMarkdown(detail.assignmentContent || "");
+				const storedReminders =
+					taskDueDate !== undefined ? desiredRemindersJson : null;
 
 				if (!syncedRecord || !isCurrentProject) {
 					const newTask = await ticktickClient.createTask({
 						title: taskTitle,
 						projectId: targetProjectId,
 						content: markdownContent,
-						...(taskDueDate !== undefined ? { dueDate: taskDueDate } : {}),
+						...(taskDueDate !== undefined
+							? {
+									dueDate: taskDueDate,
+									isAllDay: false,
+									reminders: userReminders,
+								}
+							: {}),
 						timeZone: "Asia/Shanghai",
 						priority: 3,
 					});
@@ -513,25 +553,44 @@ export class SyncService {
 						targetProjectId,
 						taskTitle,
 						taskDueDate ?? null,
+						storedReminders,
 					);
 					synced++;
 				} else if (
 					syncedRecord.title !== taskTitle ||
-					(syncedRecord.due_date ?? null) !== (taskDueDate ?? null)
+					(syncedRecord.due_date ?? null) !== (taskDueDate ?? null) ||
+					!this.areRemindersSynced(
+						syncedRecord,
+						taskDueDate,
+						userHasCustomReminders,
+						desiredRemindersJson,
+					)
 				) {
 					await ticktickClient.updateTask({
 						id: syncedRecord.ticktick_task_id,
 						title: taskTitle,
 						projectId: targetProjectId,
 						content: markdownContent,
-						...(taskDueDate !== undefined ? { dueDate: taskDueDate } : {}),
+						...(taskDueDate !== undefined
+							? {
+									dueDate: taskDueDate,
+									isAllDay: false,
+									reminders: userReminders,
+								}
+							: {}),
 						timeZone: "Asia/Shanghai",
 					});
 					await this.db
 						.prepare(
-							"UPDATE synced_tasks SET title = ?, due_date = ?, last_synced_at = (strftime('%s', 'now')) WHERE source = 'ucloud' AND activity_id = ? AND user_id = ?",
+							"UPDATE synced_tasks SET title = ?, due_date = ?, reminders = ?, last_synced_at = (strftime('%s', 'now')) WHERE source = 'ucloud' AND activity_id = ? AND user_id = ?",
 						)
-						.bind(taskTitle, taskDueDate ?? null, item.activityId, user.id)
+						.bind(
+							taskTitle,
+							taskDueDate ?? null,
+							storedReminders,
+							item.activityId,
+							user.id,
+						)
 						.run();
 					updated++;
 				} else {
@@ -622,6 +681,10 @@ export class SyncService {
 			(item) => item.activitylabel === "作业" || item.contenttype === "4",
 		);
 		const kpTodoMap = new Map(workList.map((t) => [t.id, t]));
+		const userReminders = parseUserReminders(user.ticktick_reminders);
+		const desiredRemindersJson = JSON.stringify(userReminders);
+		const userHasCustomReminders =
+			user.ticktick_reminders !== null && user.ticktick_reminders !== undefined;
 
 		let synced = 0;
 		let updated = 0;
@@ -660,13 +723,21 @@ export class SyncService {
 					parseKetangpaiDate(item.endtime),
 				);
 				const markdownContent = htmlToMarkdown(item.contentdescription || "");
+				const storedReminders =
+					taskDueDate !== undefined ? desiredRemindersJson : null;
 
 				if (!syncedRecord || !isCurrentProject) {
 					const newTask = await ticktickClient.createTask({
 						title: taskTitle,
 						projectId: targetProjectId,
 						content: markdownContent,
-						...(taskDueDate !== undefined ? { dueDate: taskDueDate } : {}),
+						...(taskDueDate !== undefined
+							? {
+									dueDate: taskDueDate,
+									isAllDay: false,
+									reminders: userReminders,
+								}
+							: {}),
 						timeZone: "Asia/Shanghai",
 						priority: 3,
 					});
@@ -679,25 +750,44 @@ export class SyncService {
 						targetProjectId,
 						taskTitle,
 						taskDueDate ?? null,
+						storedReminders,
 					);
 					synced++;
 				} else if (
 					syncedRecord.title !== taskTitle ||
-					(syncedRecord.due_date ?? null) !== (taskDueDate ?? null)
+					(syncedRecord.due_date ?? null) !== (taskDueDate ?? null) ||
+					!this.areRemindersSynced(
+						syncedRecord,
+						taskDueDate,
+						userHasCustomReminders,
+						desiredRemindersJson,
+					)
 				) {
 					await ticktickClient.updateTask({
 						id: syncedRecord.ticktick_task_id,
 						title: taskTitle,
 						projectId: targetProjectId,
 						content: markdownContent,
-						...(taskDueDate !== undefined ? { dueDate: taskDueDate } : {}),
+						...(taskDueDate !== undefined
+							? {
+									dueDate: taskDueDate,
+									isAllDay: false,
+									reminders: userReminders,
+								}
+							: {}),
 						timeZone: "Asia/Shanghai",
 					});
 					await this.db
 						.prepare(
-							"UPDATE synced_tasks SET title = ?, due_date = ?, last_synced_at = (strftime('%s', 'now')) WHERE source = 'ketangpai' AND activity_id = ? AND user_id = ?",
+							"UPDATE synced_tasks SET title = ?, due_date = ?, reminders = ?, last_synced_at = (strftime('%s', 'now')) WHERE source = 'ketangpai' AND activity_id = ? AND user_id = ?",
 						)
-						.bind(taskTitle, taskDueDate ?? null, item.id, user.id)
+						.bind(
+							taskTitle,
+							taskDueDate ?? null,
+							storedReminders,
+							item.id,
+							user.id,
+						)
 						.run();
 					updated++;
 				} else {
