@@ -12,12 +12,13 @@
 
 ## Architecture
 The project follows a service-oriented structure:
-- **`src/index.ts`**: The main entry point. It defines the Hono application for the web UI, handles OAuth callbacks, and implements the `scheduled` handler for periodic synchronization.
-- **`src/services/sync.ts`**: Contains the core business logic for the synchronization process, including fetching undone assignments from UCloud, mapping them to Dida365 tasks, and updating the local D1 database.
+- **`src/index.tsx`**: The main entry point. It defines the Hono application for the web UI, handles OAuth callbacks, implements the `scheduled` handler that enqueues sync jobs onto the `SYNC_QUEUE` queue producer, and consumes those jobs in the `queue` handler.
+- **`src/services/sync.ts`**: Contains the core business logic for the synchronization process, including fetching undone assignments from UCloud and Ketangpai, mapping them to Dida365 tasks, and updating the local D1 database.
 - **`src/adapters/`**: contains adapters for external services.
     - `ticktick.ts`: Client for interacting with the Dida365 (TickTick) Open API.
 - **`src/clients/`**:
     - `ucloud.ts`: Client for interacting with the BUPT UCloud internal API.
+    - `ketangpai.ts`: `KetangpaiClient` for the Ketangpai QR login flow and assignment API.
 - **`src/types/`**: TypeScript definitions for API requests and responses.
 - **`migrations/`**: SQL files for managing the D1 database schema.
 
@@ -56,7 +57,12 @@ npm run lint   # Lint only
 ### Testing
 Run the test suite using Vitest:
 ```bash
-npx vitest
+npm test                 # vitest run
+npm test -- --passWithNoTests  # no test files yet
+```
+Type-check the project:
+```bash
+npm run typecheck
 ```
 
 ## Development Conventions
