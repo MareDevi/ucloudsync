@@ -1,6 +1,12 @@
 /**
  * For more details on how to configure Wrangler, refer to:
  * https://developers.cloudflare.com/workers/wrangler/configuration/
+ *
+ * Copy this file to `wrangler.jsonc` and fill in the placeholders.
+ * Secrets (TICKTICK_CLIENT_SECRET, UCLOUD_SECRET) MUST NOT live in "vars":
+ * set them with `wrangler secret put <NAME>` for production and put them in
+ * a gitignored `.dev.vars` file for local development (see .dev.vars.example).
+ * Otherwise `wrangler types` embeds their literal values in worker-configuration.d.ts.
  */
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
@@ -16,9 +22,7 @@
 	"compatibility_flags": ["nodejs_compat"],
 	"vars": {
 		"TICKTICK_CLIENT_ID": "YOUR_TICKTICK_CLIENT_ID",
-		"TICKTICK_CLIENT_SECRET": "YOUR_TICKTICK_CLIENT_SECRET",
-		"TICKTICK_REDIRECT_URI": "https://your-worker.workers.dev/oauth/ticktick/callback",
-		"UCLOUD_SECRET": "YOUR_RANDOM_SECRET_FOR_ENCRYPTION"
+		"TICKTICK_REDIRECT_URI": "https://your-worker.workers.dev/oauth/ticktick/callback"
 	},
 	"d1_databases": [
 		{
@@ -26,5 +30,21 @@
 			"database_name": "ucloudsync_db",
 			"database_id": "YOUR_D1_DATABASE_ID"
 		}
-	]
+	],
+	"queues": {
+		"producers": [
+			{
+				"binding": "SYNC_QUEUE",
+				"queue": "ucloudsync-queue"
+			}
+		],
+		"consumers": [
+			{
+				"queue": "ucloudsync-queue",
+				"max_batch_size": 5,
+				"max_batch_timeout": 5,
+				"max_retries": 3
+			}
+		]
+	}
 }

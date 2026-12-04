@@ -8,9 +8,10 @@ declare namespace Cloudflare {
 	interface Env {
 		DB: D1Database;
 		SYNC_QUEUE: Queue;
-		TICKTICK_CLIENT_ID: "gim3UtJEkFwX1a1z2A";
-		TICKTICK_CLIENT_SECRET: ")7ppzucmYBL@2_****(02V*rLIU17KD4";
-		TICKTICK_REDIRECT_URI: "https://ucloudsync.maredevi.fun/oauth/ticktick/callback";
+		TICKTICK_CLIENT_ID: string;
+		TICKTICK_CLIENT_SECRET: string;
+		TICKTICK_REDIRECT_URI: string;
+		UCLOUD_SECRET: string;
 	}
 }
 interface Env extends Cloudflare.Env {}
@@ -18,7 +19,7 @@ type StringifyValues<EnvType extends Record<string, unknown>> = {
 	[Binding in keyof EnvType]: EnvType[Binding] extends string ? EnvType[Binding] : string;
 };
 declare namespace NodeJS {
-	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "TICKTICK_CLIENT_ID" | "TICKTICK_CLIENT_SECRET" | "TICKTICK_REDIRECT_URI">> {}
+	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "TICKTICK_CLIENT_ID" | "TICKTICK_CLIENT_SECRET" | "TICKTICK_REDIRECT_URI" | "UCLOUD_SECRET">> {}
 }
 
 // Begin runtime types

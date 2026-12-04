@@ -20,15 +20,28 @@
 - **密码加密**：用户 UCloud 密码不以明文存储。采用 **AES-GCM (Web Crypto API)** 对密码进行对称加密，加密密钥由环境变量 `UCLOUD_SECRET` 注入。
 - **Cookie 安全**：Session Cookie 强制开启 `HttpOnly`, `Secure`, `SameSite=Lax`。
 - **认证鲁棒性**：采用 EAFP 风格的 Token 刷新机制，最小化认证重试开销。
+- **Secrets 管理**：`TICKTICK_CLIENT_SECRET` 与 `UCLOUD_SECRET` 属于敏感信息，**禁止**写入 `wrangler.jsonc` 的 `"vars"`，否则 `wrangler types` 会把明文值固化进 `worker-configuration.d.ts`。
 
 ## 环境变量配置 (`wrangler.jsonc`)
+
+复制 `wrangler.example.jsonc` 为 `wrangler.jsonc` 后填写非敏感配置：
 
 | 变量名 | 说明 |
 | :--- | :--- |
 | `TICKTICK_CLIENT_ID` | Dida365 开放平台 Client ID |
-| `TICKTICK_CLIENT_SECRET` | Dida365 开放平台 Client Secret |
 | `TICKTICK_REDIRECT_URI` | OAuth 回调地址 (例如 `https://your-worker.workers.dev/oauth/ticktick/callback`) |
+
+以下 Secrets **不能**放在 `"vars"` 中，必须通过 `wrangler secret put` 配置（本地开发写入 `.dev.vars`）：
+
+| Secret | 说明 |
+| :--- | :--- |
+| `TICKTICK_CLIENT_SECRET` | Dida365 开放平台 Client Secret |
 | `UCLOUD_SECRET` | **[必填]** 用于 AES 加密的 32 位随机字符串 |
+
+```bash
+npx wrangler secret put TICKTICK_CLIENT_SECRET
+npx wrangler secret put UCLOUD_SECRET
+```
 
 并需配置以下绑定：
 
@@ -36,7 +49,7 @@
 - `queues.producers`: `SYNC_QUEUE`（生产者绑定）
 - `queues.consumers`: 绑定同一队列用于消费（可按吞吐调节 `max_batch_size` / `max_batch_timeout`）
 
-可在 Shell 中运行以下命令生成：
+`UCLOUD_SECRET` 可在 Shell 中运行以下命令生成：
 ```bash
 openssl rand -hex 16
 ```
@@ -48,12 +61,18 @@ openssl rand -hex 16
    npm install
    ```
 
-2. **初始化 D1 数据库**:
+2. **配置本地 Secrets**:
+   ```bash
+   cp .dev.vars.example .dev.vars
+   # 编辑 .dev.vars 填入真实的 TICKTICK_CLIENT_SECRET / UCLOUD_SECRET
+   ```
+
+3. **初始化 D1 数据库**:
    ```bash
    npx wrangler d1 migrations apply ucloudsync_db --local
    ```
 
-3. **启动开发服务器**:
+4. **启动开发服务器**:
    ```bash
    npm run dev
    ```
@@ -64,13 +83,25 @@ openssl rand -hex 16
    ```bash
    npx wrangler d1 create ucloudsync_db
    ```
+   将返回的 `database_id` 填入 `wrangler.jsonc`。
 
 2. **执行远程迁移**:
    ```bash
    npx wrangler d1 migrations apply ucloudsync_db --remote
    ```
 
-3. **部署至 Cloudflare**:
+3. **创建队列**:
+   ```bash
+   npx wrangler queues create ucloudsync-queue
+   ```
+
+4. **配置 Secrets**:
+   ```bash
+   npx wrangler secret put TICKTICK_CLIENT_SECRET
+   npx wrangler secret put UCLOUD_SECRET
+   ```
+
+5. **部署至 Cloudflare**:
    ```bash
    npm run deploy
    ```
@@ -78,8 +109,8 @@ openssl rand -hex 16
 ## 开发规范
 
 - **Lint/Format**: 使用 [Biome](https://biomejs.dev/)。执行 `npm run check` 进行代码检查。
-- **Type Safety**: 修改 `wrangler.jsonc` 后需执行 `npm run cf-typegen` 更新 Bindings 类型。
-- **Tests**: 使用 Vitest 进行单元测试 (`npm test`)。
+- **Type Safety**: 修改 `wrangler.jsonc` 后需执行 `npm run cf-typegen` 更新 Bindings 类型；执行 `npm run typecheck` 进行 TypeScript 类型检查。
+- **Tests**: 使用 Vitest (`npm test`，等价于 `npx vitest run`)。没有测试文件时可用 `npm test -- --passWithNoTests`。
 
 ## License
 
