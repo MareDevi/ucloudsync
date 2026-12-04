@@ -59,8 +59,14 @@ app.get("/", async (c) => {
 
 app.post("/login", async (c) => {
 	const body = await c.req.parseBody();
-	const userId = body.userId as string;
-	const ucloudPassword = body.ucloudPassword as string;
+	const userId = typeof body.userId === "string" ? body.userId.trim() : "";
+	const ucloudPassword = body.ucloudPassword;
+	if (!userId || typeof ucloudPassword !== "string" || !ucloudPassword) {
+		return c.html(
+			<ErrorPage message="Student ID and password are required." />,
+			400,
+		);
+	}
 
 	try {
 		// 1. 验证登录并获取 token
@@ -306,6 +312,11 @@ app.post("/oauth/ticktick/select-project", async (c) => {
 	if (!userId) return c.redirect("/");
 
 	const body = await c.req.parseBody();
+	const projectId = body.projectId;
+	if (typeof projectId !== "string" || projectId.trim().length === 0) {
+		return c.html(<ErrorPage message="Please select a valid project." />, 400);
+	}
+
 	await c.env.DB.prepare(
 		"UPDATE users SET ticktick_project_id = ?, updated_at = (strftime('%s', 'now')) WHERE id = ?",
 	)
@@ -418,7 +429,16 @@ export default {
 					userId: message.body.userId,
 					error,
 				});
-				message.retry();
+				// Permanent failures (e.g. revoked tokens) can opt out of retries.
+				const isRetryable =
+					typeof error === "object" && error !== null && "retryable" in error
+						? Boolean(error.retryable)
+						: true;
+				if (isRetryable) {
+					message.retry();
+				} else {
+					message.ack();
+				}
 			}
 		}
 	},
