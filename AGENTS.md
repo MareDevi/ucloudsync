@@ -19,7 +19,7 @@ STOP. Your knowledge of Cloudflare Workers APIs and limits may be outdated. Alwa
 - **Framework & UI**: Hono + Hono JSX (`src/views/*.tsx`)
 - **Storage & Async Pipeline**: Cloudflare D1 (`DB`) + Cloudflare Queues (`SYNC_QUEUE`)
 - **Auth**: `@byrdocs/bupt-auth` (UCloud), Dida365 OAuth 2.0, Ketangpai WeChat QR polling, 64-hex ICS feed token
-- **Tooling**: Wrangler, Biome (lint/format), TypeScript (`strict`, `moduleResolution: "bundler"`), Vitest + `@cloudflare/vitest-pool-workers`
+- **Tooling**: Wrangler, Biome (lint/format), TypeScript (`strict`, `moduleResolution: "bundler"`), Vitest + `@cloudflare/vitest-plugin`
 
 ## Architecture
 
@@ -38,23 +38,24 @@ STOP. Your knowledge of Cloudflare Workers APIs and limits may be outdated. Alwa
 - **`src/__tests__/` & `src/services/sync.test.ts`**: Vitest unit and Miniflare D1 / Worker route integration tests.
 
 ### Database Schema (`DB`)
+
 - **`users`**: User credentials (`ucloud_password` AES-256-GCM encrypted), UCloud/Ketangpai/TickTick tokens, `ticktick_project_id`, `ticktick_reminders`, per-source enable flags (`ucloud_enabled`, `ketangpai_enabled`, `ticktick_enabled`), ICS feed credentials (`ics_token` unique 64-hex token, `ics_enabled`), and timestamps.
 - **`assignments`**: Neutral assignment cache keyed by `PRIMARY KEY (source, activity_id, user_id)` with index `idx_assignments_user_status`; the only data source for the ICS feed.
 - **`synced_tasks`**: Multi-source Dida365 mapping keyed by `PRIMARY KEY (source, activity_id, user_id)` with indexes `idx_synced_tasks_user_id` and `idx_synced_tasks_user_source_status`.
 
 ## Commands
 
-| Command | Purpose |
-| :--- | :--- |
-| `bun run dev` | Local Wrangler dev server (`--test-scheduled`) |
-| `bun run deploy` | Deploy Worker to Cloudflare |
-| `bun run cf-typegen` | Regenerate `worker-configuration.d.ts` from `wrangler.jsonc` |
-| `bun run check` | Biome lint + format + autofix |
-| `bun run lint` / `bun run format` | Biome lint only / format only |
-| `bun run typecheck` | TypeScript strict check (`tsc --noEmit`) |
-| `bun run test` | Run Vitest suite (falls back to `wrangler.example.jsonc` when `wrangler.jsonc` is absent) |
-| `npx wrangler d1 migrations apply ucloudsync_db --local` | Apply D1 migrations locally |
-| `npx wrangler d1 migrations apply ucloudsync_db --remote` | Apply D1 migrations to remote D1 |
+| Command                                                   | Purpose                                                                                   |
+| :-------------------------------------------------------- | :---------------------------------------------------------------------------------------- |
+| `bun run dev`                                             | Local Wrangler dev server (`--test-scheduled`)                                            |
+| `bun run deploy`                                          | Deploy Worker to Cloudflare                                                               |
+| `bun run cf-typegen`                                      | Regenerate `worker-configuration.d.ts` from `wrangler.jsonc`                              |
+| `bun run check`                                           | Biome lint + format + autofix                                                             |
+| `bun run lint` / `bun run format`                         | Biome lint only / format only                                                             |
+| `bun run typecheck`                                       | TypeScript strict check (`tsc --noEmit`)                                                  |
+| `bun run test`                                            | Run Vitest suite (falls back to `wrangler.example.jsonc` when `wrangler.jsonc` is absent) |
+| `npx wrangler d1 migrations apply ucloudsync_db --local`  | Apply D1 migrations locally                                                               |
+| `npx wrangler d1 migrations apply ucloudsync_db --remote` | Apply D1 migrations to remote D1                                                          |
 
 ## Development & Security Conventions
 

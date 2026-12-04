@@ -61,19 +61,22 @@ describe("TickTickClient", () => {
 		[400, false, false, false],
 		[500, false, false, true],
 		[503, false, false, true],
-	])("maps HTTP %i to a TickTickApiError with accurate flags", async (status, isUnauthorized, isNotFound, isRetryable) => {
-		mockFetch(() => new Response("failure", { status }));
-		const client = new TickTickClient("token");
+	])(
+		"maps HTTP %i to a TickTickApiError with accurate flags",
+		async (status, isUnauthorized, isNotFound, isRetryable) => {
+			mockFetch(() => new Response("failure", { status }));
+			const client = new TickTickClient("token");
 
-		const error = await captureTickTickError(client.getProjects());
+			const error = await captureTickTickError(client.getProjects());
 
-		expect(error).toBeInstanceOf(TickTickApiError);
-		expect(error.status).toBe(status);
-		expect(error.isUnauthorized).toBe(isUnauthorized);
-		expect(error.isNotFound).toBe(isNotFound);
-		expect(error.isRetryable).toBe(isRetryable);
-		expect(error.responseBody).toBe("failure");
-	});
+			expect(error).toBeInstanceOf(TickTickApiError);
+			expect(error.status).toBe(status);
+			expect(error.isUnauthorized).toBe(isUnauthorized);
+			expect(error.isNotFound).toBe(isNotFound);
+			expect(error.isRetryable).toBe(isRetryable);
+			expect(error.responseBody).toBe("failure");
+		},
+	);
 
 	it("URL-encodes ids in every path parameter", async () => {
 		const client = new TickTickClient("token");

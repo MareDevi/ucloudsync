@@ -161,7 +161,7 @@ app.get("/cal/:token", async (c) => {
 		.bind(token)
 		.first<IcsFeedUserRow>();
 	// Never reveal whether the token exists but the subscription is paused.
-	if (!user || user.ics_enabled !== 1) return c.text("Not Found", 404);
+	if (user?.ics_enabled !== 1) return c.text("Not Found", 404);
 
 	const { results: rows } = await c.env.DB.prepare(
 		`SELECT source, activity_id, title, content, due_date, source_status, updated_at

@@ -61,12 +61,15 @@ describe("CryptoHelper", () => {
 		["Unicode/Chinese", "云课堂同步 · 作业提醒 🔐"],
 		["empty string", ""],
 		["long 10KB string", "a".repeat(10 * 1024)],
-	])("round-trips %s plaintext with the v2 prefix", async (_label, plainText) => {
-		const cipherText = await helper.encrypt(plainText);
+	])(
+		"round-trips %s plaintext with the v2 prefix",
+		async (_label, plainText) => {
+			const cipherText = await helper.encrypt(plainText);
 
-		expect(cipherText.startsWith("v2:")).toBe(true);
-		await expect(helper.decrypt(cipherText)).resolves.toBe(plainText);
-	});
+			expect(cipherText.startsWith("v2:")).toBe(true);
+			await expect(helper.decrypt(cipherText)).resolves.toBe(plainText);
+		},
+	);
 
 	it("produces a distinct ciphertext for identical plaintexts (random IV)", async () => {
 		const first = await helper.encrypt("same plaintext");

@@ -776,7 +776,7 @@ export class SyncService {
 			}
 
 			const record = ticktick.localSyncedMap.get(`ucloud:${activityId}`);
-			if (!record || record.source_status !== 0) continue;
+			if (record?.source_status !== 0) continue;
 
 			if (!(await this.completeTickTickTask(ticktick.client, record))) {
 				continue;
@@ -865,8 +865,7 @@ export class SyncService {
 				const markdownContent = htmlToMarkdown(item.contentdescription || "");
 
 				const assignmentNeedsUpdate =
-					!cachedAssignment ||
-					cachedAssignment.source_status !== 0 ||
+					cachedAssignment?.source_status !== 0 ||
 					cachedAssignment.title !== taskTitle ||
 					(cachedAssignment.content ?? "") !== markdownContent ||
 					(cachedAssignment.due_date ?? null) !== (taskDueDate ?? null);

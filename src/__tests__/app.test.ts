@@ -1,4 +1,4 @@
-/// <reference path="../../node_modules/@cloudflare/vitest-pool-workers/types/cloudflare-test.d.ts" />
+/// <reference path="../../node_modules/@cloudflare/vitest-plugin/types/cloudflare-test.d.ts" />
 import { env } from "cloudflare:test";
 import type { UserInfo } from "@byrdocs/bupt-auth";
 import { generateSignedCookie } from "hono/cookie";
@@ -207,25 +207,25 @@ describe("cookie and auth security", () => {
 		{ method: "POST", path: "/settings/reminders" },
 		{ method: "GET", path: "/oauth/ticktick/login" },
 		{ method: "POST", path: "/sync" },
-	])("rejects an unsigned userId cookie on $method $path", async ({
-		method,
-		path,
-	}) => {
-		await insertUser("20230001");
+	])(
+		"rejects an unsigned userId cookie on $method $path",
+		async ({ method, path }) => {
+			await insertUser("20230001");
 
-		const res = await call(path, { method }, ["userId=20230001"]);
+			const res = await call(path, { method }, ["userId=20230001"]);
 
-		expect(res.status).toBe(302);
-		expect(res.headers.get("Location")).toBe("/");
-		if (path.includes("toggle")) {
-			const row = await env.DB.prepare(
-				"SELECT ucloud_enabled FROM users WHERE id = ?",
-			)
-				.bind("20230001")
-				.first<{ ucloud_enabled: number }>();
-			expect(row?.ucloud_enabled).toBe(1);
-		}
-	});
+			expect(res.status).toBe(302);
+			expect(res.headers.get("Location")).toBe("/");
+			if (path.includes("toggle")) {
+				const row = await env.DB.prepare(
+					"SELECT ucloud_enabled FROM users WHERE id = ?",
+				)
+					.bind("20230001")
+					.first<{ ucloud_enabled: number }>();
+				expect(row?.ucloud_enabled).toBe(1);
+			}
+		},
+	);
 
 	it("rejects an unsigned userId cookie on the login page", async () => {
 		const res = await call("/", {}, ["userId=20230001"]);
@@ -276,37 +276,42 @@ describe("cookie and auth security", () => {
 	it.each([
 		["http://localhost", false],
 		["https://localhost", true],
-	])("POST /login trims the id, stores encrypted credentials and sets a signed cookie (%s)", async (origin, expectSecure) => {
-		const login = vi.spyOn(UcloudClient, "login").mockResolvedValue(USER_INFO);
+	])(
+		"POST /login trims the id, stores encrypted credentials and sets a signed cookie (%s)",
+		async (origin, expectSecure) => {
+			const login = vi
+				.spyOn(UcloudClient, "login")
+				.mockResolvedValue(USER_INFO);
 
-		const res = await call(
-			"/login",
-			formBody({ userId: "  20230001  ", ucloudPassword: TEST_PASSWORD }),
-			[],
-			testEnv,
-			origin,
-		);
+			const res = await call(
+				"/login",
+				formBody({ userId: "  20230001  ", ucloudPassword: TEST_PASSWORD }),
+				[],
+				testEnv,
+				origin,
+			);
 
-		expect(res.status).toBe(302);
-		expect(res.headers.get("Location")).toBe("/dashboard");
-		expect(login).toHaveBeenCalledWith("20230001", TEST_PASSWORD);
+			expect(res.status).toBe(302);
+			expect(res.headers.get("Location")).toBe("/dashboard");
+			expect(login).toHaveBeenCalledWith("20230001", TEST_PASSWORD);
 
-		const row = await getUser("20230001");
-		expect(row?.ucloud_account).toBe("20230001");
-		expect(row?.ucloud_password).toMatch(/^v2:/);
-		expect(
-			await new CryptoHelper(SECRET).decrypt(row?.ucloud_password ?? ""),
-		).toBe(TEST_PASSWORD);
-		expect(row?.ucloud_access_token).toBe(USER_INFO.access_token);
-		expect(row?.ucloud_refresh_token).toBe(USER_INFO.refresh_token);
-		expect(row?.ucloud_user_id).toBe(USER_INFO.user_id);
+			const row = await getUser("20230001");
+			expect(row?.ucloud_account).toBe("20230001");
+			expect(row?.ucloud_password).toMatch(/^v2:/);
+			expect(
+				await new CryptoHelper(SECRET).decrypt(row?.ucloud_password ?? ""),
+			).toBe(TEST_PASSWORD);
+			expect(row?.ucloud_access_token).toBe(USER_INFO.access_token);
+			expect(row?.ucloud_refresh_token).toBe(USER_INFO.refresh_token);
+			expect(row?.ucloud_user_id).toBe(USER_INFO.user_id);
 
-		const cookie = cookieFor(res, "userId") ?? "";
-		expect(cookie).toMatch(/HttpOnly/i);
-		expect(cookie).toMatch(/SameSite=Lax/i);
-		expect(/(^|;\s)Secure(;|$)/i.test(cookie)).toBe(expectSecure);
-		expect(cookieValue(cookie).startsWith("20230001.")).toBe(true);
-	});
+			const cookie = cookieFor(res, "userId") ?? "";
+			expect(cookie).toMatch(/HttpOnly/i);
+			expect(cookie).toMatch(/SameSite=Lax/i);
+			expect(/(^|;\s)Secure(;|$)/i.test(cookie)).toBe(expectSecure);
+			expect(cookieValue(cookie).startsWith("20230001.")).toBe(true);
+		},
+	);
 
 	it("GET /logout is 404", async () => {
 		const res = await call("/logout", {}, [await sessionCookie()]);

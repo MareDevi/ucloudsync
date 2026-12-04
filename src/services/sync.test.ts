@@ -1,4 +1,4 @@
-/// <reference path="../../node_modules/@cloudflare/vitest-pool-workers/types/cloudflare-test.d.ts" />
+/// <reference path="../../node_modules/@cloudflare/vitest-plugin/types/cloudflare-test.d.ts" />
 
 import { env } from "cloudflare:test";
 import type { UserInfo } from "@byrdocs/bupt-auth";

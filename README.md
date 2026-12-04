@@ -73,19 +73,19 @@ migrations/             # Cloudflare D1 SQL 迁移脚本（0001–0007）
 
 复制 [wrangler.example.jsonc](wrangler.example.jsonc) 为 `wrangler.jsonc`（已加入 `.gitignore`），填写以下非敏感变量与绑定：
 
-| 配置项 | 类型 | 说明 |
-| :--- | :--- | :--- |
-| `DB` | D1 Binding | Cloudflare D1 数据库绑定（默认名 `ucloudsync_db`） |
-| `SYNC_QUEUE` | Queue Producer / Consumer | 异步同步队列（Producer 绑定名 `SYNC_QUEUE`，Consumer 订阅同一队列） |
-| `TICKTICK_CLIENT_ID` | `vars` | Dida365 开放平台 Client ID |
-| `TICKTICK_REDIRECT_URI` | `vars` | OAuth 回调地址（如 `https://your-domain/oauth/ticktick/callback`） |
+| 配置项                  | 类型                      | 说明                                                                |
+| :---------------------- | :------------------------ | :------------------------------------------------------------------ |
+| `DB`                    | D1 Binding                | Cloudflare D1 数据库绑定（默认名 `ucloudsync_db`）                  |
+| `SYNC_QUEUE`            | Queue Producer / Consumer | 异步同步队列（Producer 绑定名 `SYNC_QUEUE`，Consumer 订阅同一队列） |
+| `TICKTICK_CLIENT_ID`    | `vars`                    | Dida365 开放平台 Client ID                                          |
+| `TICKTICK_REDIRECT_URI` | `vars`                    | OAuth 回调地址（如 `https://your-domain/oauth/ticktick/callback`）  |
 
 敏感密钥必须通过 Secrets 配置（本地开发写入 `.dev.vars`，参考 [.dev.vars.example](.dev.vars.example)）：
 
-| Secret | 说明 |
-| :--- | :--- |
-| `TICKTICK_CLIENT_SECRET` | Dida365 开放平台 Client Secret |
-| `UCLOUD_SECRET` | **[必填]** 用于 AES-GCM 密码加密与会话 Cookie 签名的随机密钥 |
+| Secret                   | 说明                                                         |
+| :----------------------- | :----------------------------------------------------------- |
+| `TICKTICK_CLIENT_SECRET` | Dida365 开放平台 Client Secret                               |
+| `UCLOUD_SECRET`          | **[必填]** 用于 AES-GCM 密码加密与会话 Cookie 签名的随机密钥 |
 
 生成 `UCLOUD_SECRET` 示例：
 
@@ -98,11 +98,13 @@ openssl rand -hex 32
 推荐使用 [Bun](https://bun.sh/)（也兼容 `npm`）：
 
 1. **安装依赖**
+
    ```bash
    bun install
    ```
 
 2. **准备配置文件与本地 Secrets**
+
    ```bash
    cp wrangler.example.jsonc wrangler.jsonc
    cp .dev.vars.example .dev.vars
@@ -110,11 +112,13 @@ openssl rand -hex 32
    ```
 
 3. **初始化本地 D1 数据库**
+
    ```bash
    npx wrangler d1 migrations apply ucloudsync_db --local
    ```
 
 4. **启动本地开发服务器（支持测试 Cron 触发）**
+
    ```bash
    bun run dev
    ```
@@ -122,34 +126,39 @@ openssl rand -hex 32
 ## 部署至 Cloudflare
 
 1. **创建 D1 数据库**并将输出的 `database_id` 写入 `wrangler.jsonc`：
+
    ```bash
    npx wrangler d1 create ucloudsync_db
    ```
 
 2. **执行远程数据库迁移**：
+
    ```bash
    npx wrangler d1 migrations apply ucloudsync_db --remote
    ```
 
 3. **创建队列**（名称需与 `wrangler.jsonc` 中 `queues.producers` / `consumers` 一致）：
+
    ```bash
    npx wrangler queues create ucloudsync-queue
    ```
 
 4. **上传生产 Secrets**：
+
    ```bash
    npx wrangler secret put TICKTICK_CLIENT_SECRET
    npx wrangler secret put UCLOUD_SECRET
    ```
 
 5. **部署 Worker**：
+
    ```bash
    bun run deploy
    ```
 
 ## 代码校验与测试
 
-项目使用 **Biome** 进行代码格式化与静态检查，使用 **Vitest + `@cloudflare/vitest-pool-workers`** 在 Miniflare 运行时中执行单元测试与 D1/路由集成测试：
+项目使用 **Biome** 进行代码格式化与静态检查，使用 **Vitest + `@cloudflare/vitest-plugin`** 在 Miniflare 运行时中执行单元测试与 D1/路由集成测试：
 
 ```bash
 bun run check       # Biome lint + format 自动检查修复

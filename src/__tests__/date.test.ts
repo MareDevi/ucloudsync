@@ -48,15 +48,12 @@ describe("parseUcloudDate", () => {
 		);
 	});
 
-	it.each([
-		null,
-		undefined,
-		"",
-		"   ",
-		"not-a-date",
-	])("returns null for missing or invalid input %p", (value) => {
-		expect(parseUcloudDate(value)).toBeNull();
-	});
+	it.each([null, undefined, "", "   ", "not-a-date"])(
+		"returns null for missing or invalid input %p",
+		(value) => {
+			expect(parseUcloudDate(value)).toBeNull();
+		},
+	);
 });
 
 describe("parseKetangpaiDate", () => {
@@ -74,18 +71,12 @@ describe("parseKetangpaiDate", () => {
 		expect(parseKetangpaiDate("1700000000123")?.toISOString()).toBe(expected);
 	});
 
-	it.each([
-		"0",
-		0,
-		" 0 ",
-		-100,
-		"",
-		"abc",
-		null,
-		undefined,
-	])("returns null for missing or invalid input %p", (value) => {
-		expect(parseKetangpaiDate(value)).toBeNull();
-	});
+	it.each(["0", 0, " 0 ", -100, "", "abc", null, undefined])(
+		"returns null for missing or invalid input %p",
+		(value) => {
+			expect(parseKetangpaiDate(value)).toBeNull();
+		},
+	);
 });
 
 describe("formatTickTickDate", () => {
@@ -110,11 +101,10 @@ describe("formatTickTickDate", () => {
 		);
 	});
 
-	it.each([
-		null,
-		undefined,
-		new Date("invalid"),
-	])("returns undefined for missing or invalid dates %p", (value) => {
-		expect(formatTickTickDate(value)).toBeUndefined();
-	});
+	it.each([null, undefined, new Date("invalid")])(
+		"returns undefined for missing or invalid dates %p",
+		(value) => {
+			expect(formatTickTickDate(value)).toBeUndefined();
+		},
+	);
 });
