@@ -13,7 +13,7 @@ import { parseKetangpaiDate, parseUcloudDate } from "../utils/date";
 import { parseUserReminders } from "../utils/reminders";
 
 const SYNC_ELIGIBLE_USERS_WHERE =
-	"ticktick_access_token IS NOT NULL AND ticktick_project_id IS NOT NULL AND TRIM(ticktick_project_id) != '' AND ticktick_enabled = 1 AND (ucloud_enabled = 1 OR ketangpai_enabled = 1)";
+	"(ucloud_enabled = 1 OR ketangpai_enabled = 1) AND ((ticktick_access_token IS NOT NULL AND ticktick_project_id IS NOT NULL AND TRIM(ticktick_project_id) != '' AND ticktick_enabled = 1) OR (ics_enabled = 1 AND ics_token IS NOT NULL AND TRIM(ics_token) != ''))";
 
 const MAX_KETANGPAI_PAGES = 20;
 
@@ -45,6 +45,8 @@ export interface UserRow {
 	ucloud_enabled: number;
 	ketangpai_enabled: number;
 	ticktick_enabled: number;
+	ics_token?: string | null;
+	ics_enabled?: number;
 	last_sync_time: number | null;
 }
 
@@ -61,8 +63,26 @@ export interface SyncedTaskRow {
 	ticktick_status: number;
 }
 
+export interface AssignmentRow {
+	source: "ucloud" | "ketangpai";
+	activity_id: string;
+	user_id: string;
+	title: string;
+	content: string | null;
+	due_date: string | null;
+	source_status: number;
+	updated_at: number;
+}
+
 export interface SyncQueueMessage {
 	userId: string;
+}
+
+interface TickTickTarget {
+	client: TickTickClient;
+	targetProjectId: string;
+	localSyncedMap: Map<string, SyncedTaskRow>;
+	ticktickActiveMap: Map<string, TickTickTask>;
 }
 
 interface SyncResult {
@@ -156,47 +176,74 @@ export class SyncService {
 			skipped: 0,
 		};
 
-		if (
-			user.ticktick_enabled === 0 ||
-			!user.ticktick_access_token ||
-			!user.ticktick_project_id?.trim()
-		) {
+		const ticktickAccessToken = user.ticktick_access_token;
+		const targetProjectId = user.ticktick_project_id?.trim();
+		const ticktickReady =
+			user.ticktick_enabled === 1 &&
+			Boolean(ticktickAccessToken) &&
+			Boolean(targetProjectId);
+		const icsReady =
+			(user.ics_enabled ?? 0) === 1 && Boolean(user.ics_token?.trim());
+
+		if (!ticktickReady && !icsReady) {
 			return emptyResult;
 		}
 
-		const targetProjectId = user.ticktick_project_id.trim();
-		const ticktickClient = new TickTickClient(user.ticktick_access_token);
 		const results: SyncResult = { ...emptyResult };
 
-		// Fetch all synced tasks for this user once.
-		const { results: localSyncedTasks } = await this.db
-			.prepare("SELECT * FROM synced_tasks WHERE user_id = ?")
+		// Source-neutral assignment cache: avoids N+1 detail calls and feeds
+		// ICS-only subscriptions.
+		const { results: localAssignments } = await this.db
+			.prepare("SELECT * FROM assignments WHERE user_id = ?")
 			.bind(user.id)
-			.all<SyncedTaskRow>();
-
-		const localSyncedMap = new Map(
-			localSyncedTasks.map((t) => [`${t.source}:${t.activity_id}`, t]),
+			.all<AssignmentRow>();
+		const localAssignmentsMap = new Map(
+			localAssignments.map((a) => [`${a.source}:${a.activity_id}`, a]),
 		);
 
-		let ticktickData: TickTickProjectData;
-		try {
-			ticktickData = await ticktickClient.getProjectWithData(targetProjectId);
-		} catch (error) {
-			if (
-				error instanceof TickTickApiError &&
-				(error.isUnauthorized || error.isNotFound)
-			) {
-				throw new SyncError(`TickTick target inaccessible (${error.status})`, {
-					retryable: false,
-					cause: error,
-				});
-			}
-			throw new SyncError(
-				`Failed to fetch TickTick project ${targetProjectId}`,
-				{ retryable: true, cause: error },
+		let ticktick: TickTickTarget | null = null;
+		if (ticktickReady && ticktickAccessToken && targetProjectId) {
+			const ticktickClient = new TickTickClient(ticktickAccessToken);
+
+			// Fetch all synced tasks for this user once.
+			const { results: localSyncedTasks } = await this.db
+				.prepare("SELECT * FROM synced_tasks WHERE user_id = ?")
+				.bind(user.id)
+				.all<SyncedTaskRow>();
+
+			const localSyncedMap = new Map(
+				localSyncedTasks.map((t) => [`${t.source}:${t.activity_id}`, t]),
 			);
+
+			let ticktickData: TickTickProjectData;
+			try {
+				ticktickData = await ticktickClient.getProjectWithData(targetProjectId);
+			} catch (error) {
+				if (
+					error instanceof TickTickApiError &&
+					(error.isUnauthorized || error.isNotFound)
+				) {
+					throw new SyncError(
+						`TickTick target inaccessible (${error.status})`,
+						{
+							retryable: false,
+							cause: error,
+						},
+					);
+				}
+				throw new SyncError(
+					`Failed to fetch TickTick project ${targetProjectId}`,
+					{ retryable: true, cause: error },
+				);
+			}
+
+			ticktick = {
+				client: ticktickClient,
+				targetProjectId,
+				localSyncedMap,
+				ticktickActiveMap: new Map(ticktickData.tasks.map((t) => [t.id, t])),
+			};
 		}
-		const ticktickActiveMap = new Map(ticktickData.tasks.map((t) => [t.id, t]));
 
 		let enabledSources = 0;
 		let succeededSources = 0;
@@ -208,10 +255,9 @@ export class SyncService {
 			try {
 				const ucloudRes = await this.syncUcloud(
 					user,
-					ticktickClient,
-					targetProjectId,
-					localSyncedMap,
-					ticktickActiveMap,
+					ticktick,
+					localAssignmentsMap,
+					icsReady,
 				);
 				results.synced += ucloudRes.synced;
 				results.updated += ucloudRes.updated;
@@ -234,10 +280,8 @@ export class SyncService {
 			try {
 				const ketangpaiRes = await this.syncKetangpai(
 					user,
-					ticktickClient,
-					targetProjectId,
-					localSyncedMap,
-					ticktickActiveMap,
+					ticktick,
+					localAssignmentsMap,
 				);
 				results.synced += ketangpaiRes.synced;
 				results.updated += ketangpaiRes.updated;
@@ -385,12 +429,34 @@ export class SyncService {
 			.run();
 	}
 
+	private async upsertAssignment(
+		source: AssignmentRow["source"],
+		activityId: string,
+		userId: string,
+		title: string,
+		content: string | null,
+		dueDate: string | null,
+	): Promise<void> {
+		await this.db
+			.prepare(
+				`INSERT INTO assignments (source, activity_id, user_id, title, content, due_date, source_status, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, 0, (strftime('%s', 'now')))
+				 ON CONFLICT(source, activity_id, user_id) DO UPDATE SET
+				 	title = EXCLUDED.title,
+				 	content = EXCLUDED.content,
+				 	due_date = EXCLUDED.due_date,
+				 	source_status = 0,
+				 	updated_at = (strftime('%s', 'now'))`,
+			)
+			.bind(source, activityId, userId, title, content, dueDate)
+			.run();
+	}
+
 	private async syncUcloud(
 		user: UserRow,
-		ticktickClient: TickTickClient,
-		targetProjectId: string,
-		localSyncedMap: Map<string, SyncedTaskRow>,
-		ticktickActiveMap: Map<string, TickTickTask>,
+		ticktick: TickTickTarget | null,
+		localAssignmentsMap: Map<string, AssignmentRow>,
+		icsReady: boolean,
 	): Promise<SyncResult> {
 		const plainPassword = await this.crypto.decrypt(user.ucloud_password);
 		const ucloudClient = new UcloudClient(
@@ -474,16 +540,28 @@ export class SyncService {
 		for (const item of undoneData.undoneList) {
 			try {
 				const key = `ucloud:${item.activityId}`;
-				const syncedRecord = localSyncedMap.get(key);
+				const cachedAssignment = localAssignmentsMap.get(key);
+				const syncedRecord = ticktick?.localSyncedMap.get(key);
 				const ticktickTask = syncedRecord
-					? ticktickActiveMap.get(syncedRecord.ticktick_task_id)
+					? ticktick?.ticktickActiveMap.get(syncedRecord.ticktick_task_id)
 					: undefined;
-				const isCurrentProject = syncedRecord?.projectId === targetProjectId;
+				const isCurrentProject = Boolean(
+					ticktick && syncedRecord?.projectId === ticktick.targetProjectId,
+				);
+				const listDueDate =
+					formatTickTickDate(parseUcloudDate(item.endTime)) ?? null;
+				const assignmentUpToDate = Boolean(
+					cachedAssignment &&
+						cachedAssignment.source_status === 0 &&
+						(cachedAssignment.due_date ?? null) === listDueDate &&
+						item.activityName &&
+						cachedAssignment.title.endsWith(item.activityName),
+				);
 
 				// Already synced in this project but the user completed, moved or
 				// deleted the task in Dida365: never recreate it.
-				if (isCurrentProject && !ticktickTask) {
-					if (syncedRecord.ticktick_status === 0) {
+				if (ticktick && isCurrentProject && !ticktickTask) {
+					if (syncedRecord?.ticktick_status === 0) {
 						await this.db
 							.prepare(
 								"UPDATE synced_tasks SET ticktick_status = 2, last_synced_at = (strftime('%s', 'now')) WHERE source = 'ucloud' AND activity_id = ? AND user_id = ?",
@@ -491,15 +569,39 @@ export class SyncService {
 							.bind(item.activityId, user.id)
 							.run();
 					}
+					if (!icsReady || assignmentUpToDate) {
+						skipped++;
+						continue;
+					}
+
+					// Backfill the neutral cache without touching TickTick.
+					const detail = await ucloudClient.getUndoneDetail(item.activityId);
+					const chapterPrefix = detail.chapterName?.trim()
+						? `[${detail.chapterName.trim()}]`
+						: "";
+					const taskTitle = `[UCloud]${chapterPrefix} ${detail.assignmentTitle || item.activityName}`;
+					const taskDueDate = formatTickTickDate(
+						parseUcloudDate(detail.assignmentEndTime || item.endTime),
+					);
+					const markdownContent = htmlToMarkdown(
+						detail.assignmentContent || "",
+					);
+					await this.upsertAssignment(
+						"ucloud",
+						item.activityId,
+						user.id,
+						taskTitle,
+						markdownContent,
+						taskDueDate ?? null,
+					);
 					skipped++;
 					continue;
 				}
 
 				// The list metadata is enough to prove an existing task is
-				// unchanged; avoid the N+1 detail request.
-				if (isCurrentProject && ticktickTask && syncedRecord) {
-					const listDueDate =
-						formatTickTickDate(parseUcloudDate(item.endTime)) ?? null;
+				// unchanged; avoid the N+1 detail request when the neutral cache
+				// is fresh too.
+				if (ticktick && isCurrentProject && ticktickTask && syncedRecord) {
 					if (
 						(syncedRecord.due_date ?? null) === listDueDate &&
 						item.activityName &&
@@ -509,11 +611,17 @@ export class SyncService {
 							listDueDate,
 							userHasCustomReminders,
 							desiredRemindersJson,
-						)
+						) &&
+						(!icsReady || assignmentUpToDate)
 					) {
 						skipped++;
 						continue;
 					}
+				}
+
+				if (!ticktick && assignmentUpToDate) {
+					skipped++;
+					continue;
 				}
 
 				const detail = await ucloudClient.getUndoneDetail(item.activityId);
@@ -526,13 +634,31 @@ export class SyncService {
 					parseUcloudDate(detail.assignmentEndTime || item.endTime),
 				);
 				const markdownContent = htmlToMarkdown(detail.assignmentContent || "");
+
+				// Keep the neutral cache fresh for both TickTick and ICS.
+				await this.upsertAssignment(
+					"ucloud",
+					item.activityId,
+					user.id,
+					taskTitle,
+					markdownContent,
+					taskDueDate ?? null,
+				);
+
+				if (!ticktick) {
+					if (!cachedAssignment) synced++;
+					else updated++;
+					continue;
+				}
+
+				const target = ticktick;
 				const storedReminders =
 					taskDueDate !== undefined ? desiredRemindersJson : null;
 
 				if (!syncedRecord || !isCurrentProject) {
-					const newTask = await ticktickClient.createTask({
+					const newTask = await target.client.createTask({
 						title: taskTitle,
-						projectId: targetProjectId,
+						projectId: target.targetProjectId,
 						content: markdownContent,
 						...(taskDueDate !== undefined
 							? {
@@ -550,7 +676,7 @@ export class SyncService {
 						item.activityId,
 						newTask.id,
 						user.id,
-						targetProjectId,
+						target.targetProjectId,
 						taskTitle,
 						taskDueDate ?? null,
 						storedReminders,
@@ -566,10 +692,10 @@ export class SyncService {
 						desiredRemindersJson,
 					)
 				) {
-					await ticktickClient.updateTask({
+					await target.client.updateTask({
 						id: syncedRecord.ticktick_task_id,
 						title: taskTitle,
-						projectId: targetProjectId,
+						projectId: target.targetProjectId,
 						content: markdownContent,
 						...(taskDueDate !== undefined
 							? {
@@ -602,29 +728,57 @@ export class SyncService {
 		}
 
 		// Completion check for activities that disappeared from the undone list.
-		for (const record of localSyncedMap.values()) {
-			if (
-				record.source !== "ucloud" ||
-				ucloudUndoneMap.has(record.activity_id) ||
-				record.source_status !== 0
-			) {
-				continue;
+		// Union TickTick-mapped and neutral-cache rows (the latter matters for
+		// ICS-only users, who never load synced_tasks).
+		const completionIds = new Set<string>();
+		if (ticktick) {
+			for (const record of ticktick.localSyncedMap.values()) {
+				if (
+					record.source === "ucloud" &&
+					record.source_status === 0 &&
+					!ucloudUndoneMap.has(record.activity_id)
+				) {
+					completionIds.add(record.activity_id);
+				}
 			}
+		}
+		for (const assignment of localAssignmentsMap.values()) {
+			if (
+				assignment.source === "ucloud" &&
+				assignment.source_status === 0 &&
+				!ucloudUndoneMap.has(assignment.activity_id)
+			) {
+				completionIds.add(assignment.activity_id);
+			}
+		}
 
+		for (const activityId of completionIds) {
 			let detail: UcloudUndoneDetailData;
 			try {
-				detail = await ucloudClient.getUndoneDetail(record.activity_id);
+				detail = await ucloudClient.getUndoneDetail(activityId);
 			} catch (error) {
-				console.warn(
-					`UCloud activity ${record.activity_id} check failed:`,
-					error,
-				);
+				console.warn(`UCloud activity ${activityId} check failed:`, error);
 				continue;
 			}
 
 			if (detail.status === 0) continue;
 
-			if (!(await this.completeTickTickTask(ticktickClient, record))) {
+			await this.db
+				.prepare(
+					"UPDATE assignments SET source_status = ?, updated_at = (strftime('%s', 'now')) WHERE source = 'ucloud' AND activity_id = ? AND user_id = ?",
+				)
+				.bind(detail.status, activityId, user.id)
+				.run();
+
+			if (!ticktick) {
+				completed++;
+				continue;
+			}
+
+			const record = ticktick.localSyncedMap.get(`ucloud:${activityId}`);
+			if (!record || record.source_status !== 0) continue;
+
+			if (!(await this.completeTickTickTask(ticktick.client, record))) {
 				continue;
 			}
 
@@ -632,7 +786,7 @@ export class SyncService {
 				.prepare(
 					"UPDATE synced_tasks SET source_status = ?, ticktick_status = 2, last_synced_at = (strftime('%s', 'now')) WHERE source = 'ucloud' AND activity_id = ? AND user_id = ?",
 				)
-				.bind(detail.status, record.activity_id, user.id)
+				.bind(detail.status, activityId, user.id)
 				.run();
 			completed++;
 		}
@@ -642,10 +796,8 @@ export class SyncService {
 
 	private async syncKetangpai(
 		user: UserRow,
-		ticktickClient: TickTickClient,
-		targetProjectId: string,
-		localSyncedMap: Map<string, SyncedTaskRow>,
-		ticktickActiveMap: Map<string, TickTickTask>,
+		ticktick: TickTickTarget | null,
+		localAssignmentsMap: Map<string, AssignmentRow>,
 	): Promise<SyncResult> {
 		if (!user.ketangpai_token) {
 			return { synced: 0, updated: 0, completed: 0, skipped: 0 };
@@ -694,16 +846,53 @@ export class SyncService {
 		for (const item of workList) {
 			try {
 				const key = `ketangpai:${item.id}`;
-				const syncedRecord = localSyncedMap.get(key);
+				const cachedAssignment = localAssignmentsMap.get(key);
+				const syncedRecord = ticktick?.localSyncedMap.get(key);
 				const ticktickTask = syncedRecord
-					? ticktickActiveMap.get(syncedRecord.ticktick_task_id)
+					? ticktick?.ticktickActiveMap.get(syncedRecord.ticktick_task_id)
 					: undefined;
-				const isCurrentProject = syncedRecord?.projectId === targetProjectId;
+				const isCurrentProject = Boolean(
+					ticktick && syncedRecord?.projectId === ticktick.targetProjectId,
+				);
+
+				const coursePrefix = item.coursename?.trim()
+					? `[${item.coursename.trim()}]`
+					: "";
+				const taskTitle = `[课堂派]${coursePrefix} ${item.contenttitle}`;
+				const taskDueDate = formatTickTickDate(
+					parseKetangpaiDate(item.endtime),
+				);
+				const markdownContent = htmlToMarkdown(item.contentdescription || "");
+
+				const assignmentNeedsUpdate =
+					!cachedAssignment ||
+					cachedAssignment.source_status !== 0 ||
+					cachedAssignment.title !== taskTitle ||
+					(cachedAssignment.content ?? "") !== markdownContent ||
+					(cachedAssignment.due_date ?? null) !== (taskDueDate ?? null);
+				if (assignmentNeedsUpdate) {
+					await this.upsertAssignment(
+						"ketangpai",
+						item.id,
+						user.id,
+						taskTitle,
+						markdownContent,
+						taskDueDate ?? null,
+					);
+				}
+
+				// ICS-only mode: the neutral cache is the whole pipeline.
+				if (!ticktick) {
+					if (!cachedAssignment) synced++;
+					else if (assignmentNeedsUpdate) updated++;
+					else skipped++;
+					continue;
+				}
 
 				// Already synced in this project but no longer active in
 				// TickTick: do not recreate it.
 				if (isCurrentProject && !ticktickTask) {
-					if (syncedRecord.ticktick_status === 0) {
+					if (syncedRecord?.ticktick_status === 0) {
 						await this.db
 							.prepare(
 								"UPDATE synced_tasks SET ticktick_status = 2, last_synced_at = (strftime('%s', 'now')) WHERE source = 'ketangpai' AND activity_id = ? AND user_id = ?",
@@ -715,21 +904,14 @@ export class SyncService {
 					continue;
 				}
 
-				const coursePrefix = item.coursename?.trim()
-					? `[${item.coursename.trim()}]`
-					: "";
-				const taskTitle = `[课堂派]${coursePrefix} ${item.contenttitle}`;
-				const taskDueDate = formatTickTickDate(
-					parseKetangpaiDate(item.endtime),
-				);
-				const markdownContent = htmlToMarkdown(item.contentdescription || "");
+				const target = ticktick;
 				const storedReminders =
 					taskDueDate !== undefined ? desiredRemindersJson : null;
 
 				if (!syncedRecord || !isCurrentProject) {
-					const newTask = await ticktickClient.createTask({
+					const newTask = await target.client.createTask({
 						title: taskTitle,
-						projectId: targetProjectId,
+						projectId: target.targetProjectId,
 						content: markdownContent,
 						...(taskDueDate !== undefined
 							? {
@@ -747,7 +929,7 @@ export class SyncService {
 						item.id,
 						newTask.id,
 						user.id,
-						targetProjectId,
+						target.targetProjectId,
 						taskTitle,
 						taskDueDate ?? null,
 						storedReminders,
@@ -763,10 +945,10 @@ export class SyncService {
 						desiredRemindersJson,
 					)
 				) {
-					await ticktickClient.updateTask({
+					await target.client.updateTask({
 						id: syncedRecord.ticktick_task_id,
 						title: taskTitle,
-						projectId: targetProjectId,
+						projectId: target.targetProjectId,
 						content: markdownContent,
 						...(taskDueDate !== undefined
 							? {
@@ -801,26 +983,46 @@ export class SyncService {
 		// Completion check must only run on a complete todo list. Otherwise an
 		// active task on a later page would be falsely marked completed.
 		if (fetchedAllPages) {
-			for (const record of localSyncedMap.values()) {
+			for (const assignment of localAssignmentsMap.values()) {
 				if (
-					record.source !== "ketangpai" ||
-					kpTodoMap.has(record.activity_id) ||
-					record.source_status !== 0
+					assignment.source !== "ketangpai" ||
+					assignment.source_status !== 0 ||
+					kpTodoMap.has(assignment.activity_id)
 				) {
-					continue;
-				}
-
-				if (!(await this.completeTickTickTask(ticktickClient, record))) {
 					continue;
 				}
 
 				await this.db
 					.prepare(
-						"UPDATE synced_tasks SET source_status = 2, ticktick_status = 2, last_synced_at = (strftime('%s', 'now')) WHERE source = 'ketangpai' AND activity_id = ? AND user_id = ?",
+						"UPDATE assignments SET source_status = 2, updated_at = (strftime('%s', 'now')) WHERE source = 'ketangpai' AND activity_id = ? AND user_id = ?",
 					)
-					.bind(record.activity_id, user.id)
+					.bind(assignment.activity_id, user.id)
 					.run();
-				completed++;
+				if (!ticktick) completed++;
+			}
+
+			if (ticktick) {
+				for (const record of ticktick.localSyncedMap.values()) {
+					if (
+						record.source !== "ketangpai" ||
+						kpTodoMap.has(record.activity_id) ||
+						record.source_status !== 0
+					) {
+						continue;
+					}
+
+					if (!(await this.completeTickTickTask(ticktick.client, record))) {
+						continue;
+					}
+
+					await this.db
+						.prepare(
+							"UPDATE synced_tasks SET source_status = 2, ticktick_status = 2, last_synced_at = (strftime('%s', 'now')) WHERE source = 'ketangpai' AND activity_id = ? AND user_id = ?",
+						)
+						.bind(record.activity_id, user.id)
+						.run();
+					completed++;
+				}
 			}
 		}
 
