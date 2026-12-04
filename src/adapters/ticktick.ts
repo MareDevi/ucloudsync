@@ -113,7 +113,7 @@ export class TickTickClient {
 	}
 
 	async updateTask(task: TickTickUpdateTaskRequest): Promise<TickTickTask> {
-		return this.request<TickTickTask>(`/task/${task.id}`, {
+		return this.request<TickTickTask>(`/task/${encodeURIComponent(task.id)}`, {
 			method: "POST",
 			body: JSON.stringify(task),
 		});

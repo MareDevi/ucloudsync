@@ -107,6 +107,9 @@ export class KetangpaiClient {
 		const res = await client.request<KetangpaiLoginData>("/wechat/login", {
 			method: "POST",
 		});
+		if (res.status === 0 || !res.data?.url || !res.data?.code_key) {
+			throw new Error(res.message || "Failed to get Ketangpai login QR code");
+		}
 		return res.data;
 	}
 
@@ -126,6 +129,16 @@ export class KetangpaiClient {
 			},
 		);
 
-		return res.data;
+		// status === 0 can mean "not scanned yet" here, so return a safe default
+		// payload instead of throwing.
+		return (
+			res.data ??
+			({
+				otherType: 0,
+				token: "",
+				isenterprise: 0,
+				uid: "",
+			} as KetangpaiCheckCodeData)
+		);
 	}
 }
