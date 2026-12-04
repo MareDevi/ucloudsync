@@ -331,6 +331,52 @@ describe("manual sync security", () => {
 		expect(syncUser).toHaveBeenCalledTimes(1);
 		expect(syncUser.mock.calls[0][0].id).toBe("20230001");
 	});
+
+	it("unauthenticated POST /sync/reset redirects without deleting synced tasks", async () => {
+		await insertUser("20230001");
+		await env.DB.prepare(
+			"INSERT INTO synced_tasks (source, activity_id, ticktick_task_id, user_id, projectId) VALUES ('ucloud', 'a1', 't1', '20230001', 'p1')",
+		).run();
+
+		const res = await call("/sync/reset", { method: "POST" });
+
+		expect(res.status).toBe(302);
+		expect(res.headers.get("Location")).toBe("/");
+		const count = await env.DB.prepare(
+			"SELECT COUNT(*) AS cnt FROM synced_tasks WHERE user_id = '20230001'",
+		).first<{ cnt: number }>();
+		expect(count?.cnt).toBe(1);
+	});
+
+	it("authenticated POST /sync/reset clears only the signed-in user's synced tasks", async () => {
+		await insertUser("20230001");
+		await insertUser("20239999");
+		await env.DB.prepare(
+			"INSERT INTO synced_tasks (source, activity_id, ticktick_task_id, user_id, projectId) VALUES ('ucloud', 'a1', 't1', '20230001', 'p1'), ('ucloud', 'a2', 't2', '20239999', 'p2')",
+		).run();
+
+		const res = await call("/sync/reset", { method: "POST" }, [
+			await sessionCookie(),
+		]);
+
+		expect(res.status).toBe(302);
+		expect(res.headers.get("Location")).toBe("/dashboard?saved=reset-sync");
+
+		const mine = await env.DB.prepare(
+			"SELECT COUNT(*) AS cnt FROM synced_tasks WHERE user_id = '20230001'",
+		).first<{ cnt: number }>();
+		const other = await env.DB.prepare(
+			"SELECT COUNT(*) AS cnt FROM synced_tasks WHERE user_id = '20239999'",
+		).first<{ cnt: number }>();
+		expect(mine?.cnt).toBe(0);
+		expect(other?.cnt).toBe(1);
+
+		const dashRes = await call("/dashboard?saved=reset-sync", {}, [
+			await sessionCookie(),
+		]);
+		expect(dashRes.status).toBe(200);
+		expect(await dashRes.text()).toContain("同步记录已清空");
+	});
 });
 
 describe("OAuth CSRF and IDOR protection", () => {

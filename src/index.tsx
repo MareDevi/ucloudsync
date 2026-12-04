@@ -152,7 +152,9 @@ app.get("/dashboard", async (c) => {
 	const notice =
 		saved === "reminders"
 			? "提醒设置已保存，将在下次同步时生效；点击下方「立即手动同步」可马上更新现有未完成作业。"
-			: undefined;
+			: saved === "reset-sync"
+				? "同步记录已清空，下次同步或点击「立即手动同步」将重新拉取所有未完成作业。"
+				: undefined;
 
 	return c.render(<DashboardPage user={user} notice={notice} />);
 });
@@ -488,6 +490,16 @@ app.post("/sync", async (c) => {
 		console.error("Manual sync failed:", e);
 	}
 	return c.redirect("/dashboard");
+});
+
+app.post("/sync/reset", async (c) => {
+	const userId = await getAuthenticatedUserId(c);
+	if (!userId) return c.redirect("/");
+
+	await c.env.DB.prepare("DELETE FROM synced_tasks WHERE user_id = ?")
+		.bind(userId)
+		.run();
+	return c.redirect("/dashboard?saved=reset-sync");
 });
 
 export default {

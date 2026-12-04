@@ -434,11 +434,21 @@ export const DashboardPage = ({
 							</div>
 							<div className="row-actions">
 								<form action="/sync" method="post">
-									<button type="submit" className="btn btn-sm">
+									<button type="submit" className="btn btn-primary btn-sm">
 										立即手动同步
 									</button>
 								</form>
 							</div>
+						</div>
+						<div className="row-footer">
+							<span className="tip-text" style={{ margin: 0 }}>
+								若在滴答清单中清空了任务并希望重新同步，可重置同步记录。
+							</span>
+							<form action="/sync/reset" method="post">
+								<button type="submit" className="btn btn-ghost btn-sm">
+									重置同步记录
+								</button>
+							</form>
 						</div>
 					</div>
 				</section>
