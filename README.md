@@ -2,9 +2,6 @@
 
 基于 Cloudflare Workers 的 BUPT UCloud & 课堂派课程作业同步工具，将待办作业自动同步至 Dida365 (TickTick) 指定清单。
 
-> [!IMPORTANT]
-> **服务安全升级通知**：本项目已完成安全加固与同步引擎重构并重置了线上数据库。此前使用过的用户请重新登录 UCloud，重新绑定 **Dida365 (TickTick)** 并选择目标清单（如需课堂派请重新扫码绑定）。由于历史同步记录已清空，当前尚未提交的作业会在首次同步时重新创建一次，如清单内已有旧任务手动去重即可；后续在滴答清单中提前完成的任务不会再被重复创建。
-
 ## 核心架构
 
 - **Runtime**: Cloudflare Workers (Node.js compatibility mode)
