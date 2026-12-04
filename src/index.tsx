@@ -8,7 +8,16 @@ import type { SyncQueueMessage, UserRow } from "./services/sync";
 import { SyncService } from "./services/sync";
 import { CryptoHelper } from "./utils/crypto";
 import {
+	buildIcsCalendar,
+	computeIcsEtag,
+	generateIcsToken,
+	ICS_TOKEN_REGEX,
+	type IcsAssignmentItem,
+	type IcsFeedMode,
+} from "./utils/ics";
+import {
 	buildCustomReminderTrigger,
+	parseUserReminders,
 	type ReminderUnit,
 	validateReminderTriggers,
 } from "./utils/reminders";
@@ -30,6 +39,14 @@ type Bindings = {
 };
 
 type AppContext = Context<{ Bindings: Bindings }>;
+
+type IcsFeedUserRow = {
+	id: string;
+	ticktick_reminders: string | null;
+	last_sync_time: number | null;
+	updated_at: number | null;
+	ics_enabled: number | null;
+};
 
 const app = new Hono<{ Bindings: Bindings }>();
 
@@ -131,6 +148,74 @@ app.post("/logout", (c) => {
 	return c.redirect("/");
 });
 
+// --- Public ICS feed ---
+
+app.get("/cal/:token", async (c) => {
+	const rawParam = c.req.param("token");
+	const token = rawParam.replace(/\.ics$/i, "");
+	if (!ICS_TOKEN_REGEX.test(token)) return c.text("Not Found", 404);
+
+	const user = await c.env.DB.prepare(
+		"SELECT id, ticktick_reminders, last_sync_time, updated_at, ics_enabled FROM users WHERE ics_token = ?",
+	)
+		.bind(token)
+		.first<IcsFeedUserRow>();
+	// Never reveal whether the token exists but the subscription is paused.
+	if (!user || user.ics_enabled !== 1) return c.text("Not Found", 404);
+
+	const { results: rows } = await c.env.DB.prepare(
+		`SELECT source, activity_id, title, content, due_date, source_status, updated_at
+     FROM assignments
+     WHERE user_id = ? AND source_status = 0
+     ORDER BY CASE WHEN due_date IS NULL THEN 1 ELSE 0 END, due_date ASC, activity_id ASC`,
+	)
+		.bind(user.id)
+		.all<IcsAssignmentItem>();
+
+	const mode: IcsFeedMode =
+		c.req.query("type")?.toLowerCase() === "vtodo" ? "todo" : "event";
+
+	// Deterministic DTSTAMP keeps the ETag stable between content changes.
+	const latestTs = Math.max(
+		user.last_sync_time ?? 0,
+		user.updated_at ?? 0,
+		...rows.map((row) => row.updated_at ?? 0),
+	);
+	const icsContent = buildIcsCalendar(rows, {
+		mode,
+		reminders: parseUserReminders(user.ticktick_reminders),
+		now: latestTs > 0 ? new Date(latestTs * 1000) : new Date(0),
+	});
+	const etag = await computeIcsEtag(icsContent);
+
+	const ifNoneMatch = c.req.header("If-None-Match");
+	const etagMatched = ifNoneMatch
+		?.split(",")
+		.map((value) => value.trim())
+		.includes(etag);
+	if (etagMatched) {
+		return new Response(null, {
+			status: 304,
+			headers: {
+				ETag: etag,
+				"Cache-Control": "private, max-age=300",
+				"X-Robots-Tag": "noindex, nofollow",
+			},
+		});
+	}
+
+	return new Response(icsContent, {
+		status: 200,
+		headers: {
+			"Content-Type": "text/calendar; charset=utf-8",
+			"Content-Disposition": 'inline; filename="ucloudsync.ics"',
+			"Cache-Control": "private, max-age=300",
+			ETag: etag,
+			"X-Robots-Tag": "noindex, nofollow",
+		},
+	});
+});
+
 app.get("/dashboard", async (c) => {
 	const userId = await getAuthenticatedUserId(c);
 	if (!userId) return c.redirect("/");
@@ -154,9 +239,17 @@ app.get("/dashboard", async (c) => {
 			? "提醒设置已保存，将在下次同步时生效；点击下方「立即手动同步」可马上更新现有未完成作业。"
 			: saved === "reset-sync"
 				? "同步记录已清空，下次同步或点击「立即手动同步」将重新拉取所有未完成作业。"
-				: undefined;
+				: saved === "ics-enabled"
+					? "日历订阅已开启，点击下方「立即手动同步」即可写入最新作业并供日历订阅拉取。"
+					: saved === "ics-rotated"
+						? "订阅链接已重置，旧链接已立即失效，请在日历应用中替换为新链接。"
+						: undefined;
 
-	return c.render(<DashboardPage user={user} notice={notice} />);
+	const origin = new URL(c.req.url).origin;
+
+	return c.render(
+		<DashboardPage user={user} notice={notice} origin={origin} />,
+	);
 });
 
 app.get("/dashboard/reselect-project", async (c) => {
@@ -322,6 +415,50 @@ app.post("/settings/reminders", async (c) => {
 		.run();
 
 	return c.redirect("/dashboard?saved=reminders");
+});
+
+// --- ICS subscription settings ---
+
+app.post("/settings/ics/toggle", async (c) => {
+	const userId = await getAuthenticatedUserId(c);
+	if (!userId) return c.redirect("/");
+
+	const row = await c.env.DB.prepare(
+		"SELECT ics_token, ics_enabled FROM users WHERE id = ?",
+	)
+		.bind(userId)
+		.first<{ ics_token: string | null; ics_enabled: number | null }>();
+	if (!row) return c.redirect("/");
+
+	if ((row.ics_enabled ?? 0) === 1) {
+		await c.env.DB.prepare(
+			"UPDATE users SET ics_enabled = 0, updated_at = (strftime('%s', 'now')) WHERE id = ?",
+		)
+			.bind(userId)
+			.run();
+		return c.redirect("/dashboard");
+	}
+
+	const token = row.ics_token?.trim() || generateIcsToken();
+	await c.env.DB.prepare(
+		"UPDATE users SET ics_enabled = 1, ics_token = ?, updated_at = (strftime('%s', 'now')) WHERE id = ?",
+	)
+		.bind(token, userId)
+		.run();
+	return c.redirect("/dashboard?saved=ics-enabled");
+});
+
+app.post("/settings/ics/regenerate", async (c) => {
+	const userId = await getAuthenticatedUserId(c);
+	if (!userId) return c.redirect("/");
+
+	const token = generateIcsToken();
+	await c.env.DB.prepare(
+		"UPDATE users SET ics_token = ?, ics_enabled = 1, updated_at = (strftime('%s', 'now')) WHERE id = ?",
+	)
+		.bind(token, userId)
+		.run();
+	return c.redirect("/dashboard?saved=ics-rotated");
 });
 
 // --- OAuth Handlers ---
@@ -497,6 +634,9 @@ app.post("/sync/reset", async (c) => {
 	if (!userId) return c.redirect("/");
 
 	await c.env.DB.prepare("DELETE FROM synced_tasks WHERE user_id = ?")
+		.bind(userId)
+		.run();
+	await c.env.DB.prepare("DELETE FROM assignments WHERE user_id = ?")
 		.bind(userId)
 		.run();
 	return c.redirect("/dashboard?saved=reset-sync");

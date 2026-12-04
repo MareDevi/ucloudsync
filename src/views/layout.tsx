@@ -593,6 +593,24 @@ h1 {
   color: var(--ink-muted);
 }
 
+/* Private ICS subscription URL */
+.ics-url-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ics-url-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+}
+
+.ics-url-row .btn {
+  flex: 0 0 auto;
+  height: 34px;
+}
+
 .preset-grid {
   display: flex;
   flex-wrap: wrap;
@@ -826,6 +844,12 @@ h1 {
   }
   .reminder-block {
     padding: 14px 16px;
+  }
+  .ics-url-row {
+    flex-wrap: wrap;
+  }
+  .ics-url-row .input {
+    flex: 1 1 100%;
   }
   .custom-builder .input {
     flex: 1 1 90px;

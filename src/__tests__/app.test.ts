@@ -64,6 +64,11 @@ const SCHEMA = [
 	"CREATE INDEX IF NOT EXISTS idx_synced_tasks_user_source_status ON synced_tasks(user_id, source, source_status)",
 	"ALTER TABLE users ADD COLUMN ticktick_reminders TEXT",
 	"ALTER TABLE synced_tasks ADD COLUMN reminders TEXT",
+	"ALTER TABLE users ADD COLUMN ics_token TEXT",
+	"ALTER TABLE users ADD COLUMN ics_enabled INTEGER DEFAULT 0",
+	"CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ics_token ON users(ics_token) WHERE ics_token IS NOT NULL",
+	"CREATE TABLE IF NOT EXISTS assignments (source TEXT NOT NULL, activity_id TEXT NOT NULL, user_id TEXT NOT NULL, title TEXT NOT NULL, content TEXT, due_date TEXT, source_status INTEGER DEFAULT 0, updated_at INTEGER DEFAULT (strftime('%s', 'now')), PRIMARY KEY (source, activity_id, user_id), FOREIGN KEY (user_id) REFERENCES users(id))",
+	"CREATE INDEX IF NOT EXISTS idx_assignments_user_status ON assignments(user_id, source_status)",
 ].join("\n");
 
 interface StoredUser {
@@ -76,6 +81,8 @@ interface StoredUser {
 	ticktick_access_token: string | null;
 	ticktick_project_id: string | null;
 	ticktick_reminders: string | null;
+	ics_token: string | null;
+	ics_enabled: number | null;
 	ucloud_enabled: number | null;
 	ketangpai_enabled: number | null;
 }
@@ -83,7 +90,7 @@ interface StoredUser {
 beforeEach(async () => {
 	vi.restoreAllMocks();
 	await env.DB.exec(
-		"DROP TABLE IF EXISTS synced_tasks; DROP TABLE IF EXISTS users;",
+		"DROP TABLE IF EXISTS assignments; DROP TABLE IF EXISTS synced_tasks; DROP TABLE IF EXISTS users;",
 	);
 	await env.DB.exec(SCHEMA);
 });
@@ -111,6 +118,31 @@ async function getUser(id: string): Promise<StoredUser | null> {
 	return env.DB.prepare("SELECT * FROM users WHERE id = ?")
 		.bind(id)
 		.first<StoredUser>();
+}
+
+async function insertAssignment(
+	source: "ucloud" | "ketangpai",
+	activityId: string,
+	userId: string,
+	extra: Record<string, string | number | null> = {},
+): Promise<void> {
+	const row: Record<string, string | number | null> = {
+		source,
+		activity_id: activityId,
+		user_id: userId,
+		title: `Assignment ${activityId}`,
+		content: null,
+		due_date: null,
+		source_status: 0,
+		...extra,
+	};
+	const columns = Object.keys(row);
+	const placeholders = columns.map(() => "?").join(", ");
+	await env.DB.prepare(
+		`INSERT INTO assignments (${columns.join(", ")}) VALUES (${placeholders})`,
+	)
+		.bind(...columns.map((column) => row[column]))
+		.run();
 }
 
 async function signedCookie(
@@ -639,6 +671,203 @@ describe("custom reminders settings & Chinese UI", () => {
 
 		expect(res.status).toBe(400);
 		expect(await res.text()).toContain("提醒设置无效");
+	});
+});
+
+describe("private ICS subscription", () => {
+	const ICS_TOKEN = "a".repeat(64);
+	const OTHER_TOKEN = "b".repeat(64);
+	const DUE = "2026-12-31T23:59:00+0800";
+
+	it("redirects unauthenticated ICS settings actions to /", async () => {
+		for (const path of ["/settings/ics/toggle", "/settings/ics/regenerate"]) {
+			const res = await call(path, { method: "POST" });
+
+			expect(res.status).toBe(302);
+			expect(res.headers.get("Location")).toBe("/");
+		}
+	});
+
+	it("enables ICS with a generated token, renders the feed URL, then disables without losing the token", async () => {
+		await insertUser("20230001");
+
+		const res = await call("/settings/ics/toggle", { method: "POST" }, [
+			await sessionCookie(),
+		]);
+
+		expect(res.status).toBe(302);
+		expect(res.headers.get("Location")).toBe("/dashboard?saved=ics-enabled");
+
+		const enabled = await getUser("20230001");
+		expect(enabled?.ics_enabled).toBe(1);
+		expect(enabled?.ics_token).toMatch(/^[0-9a-f]{64}$/);
+		const token = enabled?.ics_token ?? "";
+
+		const dashRes = await call("/dashboard?saved=ics-enabled", {}, [
+			await sessionCookie(),
+		]);
+		const dashHtml = await dashRes.text();
+		expect(dashRes.status).toBe(200);
+		expect(dashHtml).toContain("日历订阅已开启");
+		expect(dashHtml).toContain(`http://localhost/cal/${token}.ics`);
+		expect(dashHtml).toContain(`webcal://localhost/cal/${token}.ics`);
+
+		const disableRes = await call("/settings/ics/toggle", { method: "POST" }, [
+			await sessionCookie(),
+		]);
+
+		expect(disableRes.status).toBe(302);
+		expect(disableRes.headers.get("Location")).toBe("/dashboard");
+		const disabled = await getUser("20230001");
+		expect(disabled?.ics_enabled).toBe(0);
+		expect(disabled?.ics_token).toBe(token);
+	});
+
+	it("rotates the token on regenerate and invalidates the old feed URL", async () => {
+		await insertUser("20230001", {
+			ics_token: ICS_TOKEN,
+			ics_enabled: 1,
+		});
+
+		const res = await call("/settings/ics/regenerate", { method: "POST" }, [
+			await sessionCookie(),
+		]);
+
+		expect(res.status).toBe(302);
+		expect(res.headers.get("Location")).toBe("/dashboard?saved=ics-rotated");
+
+		const row = await getUser("20230001");
+		expect(row?.ics_token).toMatch(/^[0-9a-f]{64}$/);
+		expect(row?.ics_token).not.toBe(ICS_TOKEN);
+		expect(row?.ics_enabled).toBe(1);
+
+		const oldRes = await call(`/cal/${ICS_TOKEN}.ics`);
+		expect(oldRes.status).toBe(404);
+	});
+
+	it.each([
+		["a malformed token", "/cal/not-a-token.ics"],
+		["an unknown token", `/cal/${OTHER_TOKEN}.ics`],
+	])("returns 404 for %s", async (_label, path) => {
+		await insertUser("20230001");
+
+		const res = await call(path);
+
+		expect(res.status).toBe(404);
+	});
+
+	it("returns 404 when the subscription is disabled", async () => {
+		await insertUser("20230001", { ics_token: ICS_TOKEN, ics_enabled: 0 });
+
+		const res = await call(`/cal/${ICS_TOKEN}.ics`);
+
+		expect(res.status).toBe(404);
+	});
+
+	it("serves a VEVENT feed with alarms and omits completed assignments", async () => {
+		await insertUser("20230001", {
+			ics_token: ICS_TOKEN,
+			ics_enabled: 1,
+			ticktick_reminders: JSON.stringify(["TRIGGER:-P1D"]),
+		});
+		await insertAssignment("ucloud", "a1", "20230001", {
+			title: "UndoneAssignment",
+			due_date: DUE,
+		});
+		await insertAssignment("ketangpai", "a2", "20230001", {
+			title: "CompletedAssignment",
+			due_date: DUE,
+			source_status: 2,
+		});
+
+		const res = await call(`/cal/${ICS_TOKEN}.ics`);
+
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Content-Type")).toBe(
+			"text/calendar; charset=utf-8",
+		);
+		expect(res.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+		expect(res.headers.get("ETag")).toMatch(/^W\/"[0-9a-f]{24}"$/);
+		const body = await res.text();
+		expect(body).toContain("BEGIN:VEVENT");
+		expect(body).toContain("SUMMARY:UndoneAssignment");
+		expect(body).toContain("BEGIN:VALARM");
+		expect(body).toContain("TRIGGER:-P1D");
+		expect(body).not.toContain("SUMMARY:CompletedAssignment");
+	});
+
+	it("serves VTODO entries including undated assignments", async () => {
+		await insertUser("20230001", {
+			ics_token: ICS_TOKEN,
+			ics_enabled: 1,
+		});
+		await insertAssignment("ucloud", "a1", "20230001", {
+			title: "UndatedAssignment",
+			due_date: null,
+		});
+
+		const res = await call(`/cal/${ICS_TOKEN}.ics?type=vtodo`);
+
+		expect(res.status).toBe(200);
+		const body = await res.text();
+		expect(body).toContain("BEGIN:VTODO");
+		expect(body).toContain("SUMMARY:UndatedAssignment");
+		expect(body).not.toContain("BEGIN:VEVENT");
+	});
+
+	it("returns 304 with an empty body when If-None-Match matches", async () => {
+		await insertUser("20230001", {
+			ics_token: ICS_TOKEN,
+			ics_enabled: 1,
+		});
+		await insertAssignment("ucloud", "a1", "20230001", { due_date: DUE });
+
+		const first = await call(`/cal/${ICS_TOKEN}.ics`);
+		const etag = first.headers.get("ETag") ?? "";
+		expect(etag).not.toBe("");
+
+		const second = await call(`/cal/${ICS_TOKEN}.ics`, {
+			headers: { "If-None-Match": `W/"other", ${etag}` },
+		});
+
+		expect(second.status).toBe(304);
+		expect(second.headers.get("ETag")).toBe(etag);
+		expect(await second.text()).toBe("");
+	});
+
+	it("POST /sync/reset clears synced tasks and assignments for the signed-in user only", async () => {
+		await insertUser("20230001");
+		await insertUser("20239999");
+		await env.DB.prepare(
+			"INSERT INTO synced_tasks (source, activity_id, ticktick_task_id, user_id, projectId) VALUES ('ucloud', 'a1', 't1', '20230001', 'p1'), ('ucloud', 'a2', 't2', '20239999', 'p2')",
+		).run();
+		await insertAssignment("ucloud", "a1", "20230001");
+		await insertAssignment("ucloud", "a2", "20239999");
+
+		const res = await call("/sync/reset", { method: "POST" }, [
+			await sessionCookie(),
+		]);
+
+		expect(res.status).toBe(302);
+		expect(res.headers.get("Location")).toBe("/dashboard?saved=reset-sync");
+
+		const mineTasks = await env.DB.prepare(
+			"SELECT COUNT(*) AS cnt FROM synced_tasks WHERE user_id = '20230001'",
+		).first<{ cnt: number }>();
+		const mineAssignments = await env.DB.prepare(
+			"SELECT COUNT(*) AS cnt FROM assignments WHERE user_id = '20230001'",
+		).first<{ cnt: number }>();
+		const otherTasks = await env.DB.prepare(
+			"SELECT COUNT(*) AS cnt FROM synced_tasks WHERE user_id = '20239999'",
+		).first<{ cnt: number }>();
+		const otherAssignments = await env.DB.prepare(
+			"SELECT COUNT(*) AS cnt FROM assignments WHERE user_id = '20239999'",
+		).first<{ cnt: number }>();
+
+		expect(mineTasks?.cnt).toBe(0);
+		expect(mineAssignments?.cnt).toBe(0);
+		expect(otherTasks?.cnt).toBe(1);
+		expect(otherAssignments?.cnt).toBe(1);
 	});
 });
 

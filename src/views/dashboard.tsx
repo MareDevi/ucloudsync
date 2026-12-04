@@ -92,14 +92,20 @@ export const LoginPage = () => (
 export const DashboardPage = ({
 	user,
 	notice,
+	origin = "",
 }: {
 	user: UserRow;
 	notice?: string;
+	origin?: string;
 }) => {
 	const activeReminders = parseUserReminders(user.ticktick_reminders);
 	const activeSet = new Set(activeReminders);
 	const presetTriggers = new Set(REMINDER_PRESETS.map((p) => p.trigger));
 	const customReminders = activeReminders.filter((t) => !presetTriggers.has(t));
+	const icsActive =
+		(user.ics_enabled ?? 0) === 1 && Boolean(user.ics_token?.trim());
+	const icsUrl = icsActive ? `${origin}/cal/${user.ics_token}.ics` : "";
+	const webcalUrl = icsUrl.replace(/^https?:\/\//i, "webcal://");
 
 	const lastSyncText = user.last_sync_time
 		? new Date(user.last_sync_time * 1000).toLocaleString("zh-CN", {
@@ -284,6 +290,90 @@ export const DashboardPage = ({
 
 				<section className="section">
 					<div className="section-head">
+						<h2 className="section-title">日历订阅 · ICS</h2>
+					</div>
+					<div className="panel">
+						<div className="row">
+							<div className="row-main">
+								<div className="row-title-line">
+									<span className="row-title">日历订阅 (ICS)</span>
+									<span className={`status${icsActive ? " is-on" : ""}`}>
+										{icsActive ? "运行中" : "未开启"}
+									</span>
+								</div>
+								<div className="row-sub">
+									支持 Apple 日历、Google Calendar、Outlook
+									等，无需绑定滴答清单也可使用
+								</div>
+							</div>
+							<div className="row-actions">
+								<form action="/settings/ics/toggle" method="post">
+									<button
+										type="submit"
+										className={`btn btn-sm${icsActive ? "" : " btn-primary"}`}
+									>
+										{icsActive ? "暂停" : "开启订阅"}
+									</button>
+								</form>
+							</div>
+						</div>
+						{icsActive && (
+							<>
+								<div className="reminder-block">
+									<div className="block-label">
+										私有订阅链接（请勿泄露给他人）
+									</div>
+									<div className="ics-url-row">
+										<input
+											id="ics-feed-url"
+											className="input mono"
+											type="text"
+											value={icsUrl}
+											readOnly
+											aria-label="ICS 订阅链接"
+										/>
+										<button
+											type="button"
+											id="copy-ics-btn"
+											className="btn btn-sm"
+											data-copy-target="ics-feed-url"
+										>
+											复制链接
+										</button>
+									</div>
+									<div
+										id="ics-copy-feedback"
+										className="field-hint"
+										role="status"
+										aria-live="polite"
+									/>
+									<p className="tip-text">
+										默认输出日历事件（VEVENT），支持同步下方配置的自定义提醒；如需待办格式（VTODO，适用于
+										Thunderbird / Tasks.org）可在链接末尾加 ?type=vtodo。Apple
+										日历刷新较快，Google Calendar 通常每 12–24 小时刷新一次。
+									</p>
+								</div>
+								<div className="row-footer">
+									{webcalUrl.startsWith("webcal://") ? (
+										<a href={webcalUrl} className="btn btn-sm">
+											在日历中订阅
+										</a>
+									) : (
+										<span />
+									)}
+									<form action="/settings/ics/regenerate" method="post">
+										<button type="submit" className="btn btn-ghost btn-sm">
+											重置链接
+										</button>
+									</form>
+								</div>
+							</>
+						)}
+					</div>
+				</section>
+
+				<section className="section">
+					<div className="section-head">
 						<h2 className="section-title">任务提醒</h2>
 						<span id="reminder-count" className="section-meta">
 							已选 {activeReminders.length} / {MAX_REMINDERS}
@@ -402,7 +492,8 @@ export const DashboardPage = ({
 								aria-live="polite"
 							/>
 							<p className="tip-text">
-								仅对带有截止时间的作业生效。滴答清单免费版单任务通常支持最多 2
+								仅对带有截止时间的作业生效。提醒会同时写入滴答清单任务与 ICS
+								日历（VALARM）；滴答清单免费版单任务通常支持最多 2
 								条提醒，高级会员支持最多 {MAX_REMINDERS} 条。
 							</p>
 						</div>
@@ -457,6 +548,38 @@ export const DashboardPage = ({
 			<script
 				dangerouslySetInnerHTML={{
 					__html: `
+(() => {
+	const btn = document.getElementById("copy-ics-btn");
+	const feedback = document.getElementById("ics-copy-feedback");
+	if (!btn || !feedback) return;
+	const target = document.getElementById(btn.dataset.copyTarget || "");
+	if (!target) return;
+
+	const setFeedback = (message, ok) => {
+		feedback.textContent = message;
+		feedback.className = "field-hint" + (ok ? " is-ok" : " is-error");
+	};
+
+	btn.addEventListener("click", async () => {
+		const text = target.value || "";
+		if (!text) return;
+		try {
+			if (navigator.clipboard && window.isSecureContext) {
+				await navigator.clipboard.writeText(text);
+			} else {
+				target.focus();
+				target.select();
+				if (!document.execCommand("copy")) {
+					throw new Error("copy failed");
+				}
+			}
+			setFeedback("链接已复制到剪贴板", true);
+		} catch (e) {
+			setFeedback("复制失败，请手动选择链接后复制", false);
+		}
+	});
+})();
+
 (() => {
 	const form = document.getElementById("reminder-form");
 	if (!form) return;
