@@ -62,6 +62,8 @@ const SCHEMA = [
 	"ALTER TABLE synced_tasks_new RENAME TO synced_tasks",
 	"CREATE INDEX IF NOT EXISTS idx_synced_tasks_user_id ON synced_tasks(user_id)",
 	"CREATE INDEX IF NOT EXISTS idx_synced_tasks_user_source_status ON synced_tasks(user_id, source, source_status)",
+	"ALTER TABLE users ADD COLUMN ticktick_reminders TEXT",
+	"ALTER TABLE synced_tasks ADD COLUMN reminders TEXT",
 ].join("\n");
 
 interface StoredUser {
@@ -73,6 +75,7 @@ interface StoredUser {
 	ucloud_user_id: string | null;
 	ticktick_access_token: string | null;
 	ticktick_project_id: string | null;
+	ticktick_reminders: string | null;
 	ucloud_enabled: number | null;
 	ketangpai_enabled: number | null;
 }
@@ -169,6 +172,7 @@ describe("cookie and auth security", () => {
 	it.each([
 		{ method: "GET", path: "/dashboard" },
 		{ method: "POST", path: "/settings/toggle/ucloud" },
+		{ method: "POST", path: "/settings/reminders" },
 		{ method: "GET", path: "/oauth/ticktick/login" },
 		{ method: "POST", path: "/sync" },
 	])("rejects an unsigned userId cookie on $method $path", async ({
@@ -478,6 +482,117 @@ describe("OAuth CSRF and IDOR protection", () => {
 		expect((await getUser("20239999"))?.ticktick_project_id).toBe(
 			"victim-project",
 		);
+	});
+});
+
+describe("custom reminders settings & Chinese UI", () => {
+	it("renders the Chinese login page", async () => {
+		const res = await call("/");
+		const body = await res.text();
+
+		expect(res.status).toBe(200);
+		expect(body).toContain('lang="zh-CN"');
+		expect(body).toContain("UCloud 作业同步");
+		expect(body).toContain("登录控制台");
+	});
+
+	it("saves multiple preset and custom reminders and displays them on the dashboard", async () => {
+		await insertUser("20230001");
+		const params = new URLSearchParams();
+		params.append("reminders", "TRIGGER:PT0S");
+		params.append("reminders", "TRIGGER:-PT30M");
+		params.append("reminders", "TRIGGER:-P1D");
+		params.append("customValue", "12");
+		params.append("customUnit", "hours");
+
+		const res = await call(
+			"/settings/reminders",
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/x-www-form-urlencoded" },
+				body: params.toString(),
+			},
+			[await sessionCookie()],
+		);
+
+		expect(res.status).toBe(302);
+		expect(res.headers.get("Location")).toBe("/dashboard?saved=reminders");
+
+		const stored = await getUser("20230001");
+		expect(stored?.ticktick_reminders).toBe(
+			JSON.stringify([
+				"TRIGGER:-P1D",
+				"TRIGGER:-PT12H",
+				"TRIGGER:-PT30M",
+				"TRIGGER:PT0S",
+			]),
+		);
+
+		const dashRes = await call("/dashboard?saved=reminders", {}, [
+			await sessionCookie(),
+		]);
+		const dashHtml = await dashRes.text();
+		expect(dashRes.status).toBe(200);
+		expect(dashHtml).toContain("提醒设置已保存");
+		expect(dashHtml).toContain("截止前 1 天");
+		expect(dashHtml).toContain("截止前 12 小时");
+		expect(dashHtml).toContain("截止前 30 分钟");
+		expect(dashHtml).toContain("截止时准时提醒");
+		expect(dashHtml).toContain("已选 4 / 5");
+	});
+
+	it("allows clearing all reminders to an empty list", async () => {
+		await insertUser("20230001", {
+			ticktick_reminders: JSON.stringify(["TRIGGER:-P1D"]),
+		});
+
+		const res = await call("/settings/reminders", formBody({}), [
+			await sessionCookie(),
+		]);
+
+		expect(res.status).toBe(302);
+		expect((await getUser("20230001"))?.ticktick_reminders).toBe("[]");
+	});
+
+	it("rejects more than 5 reminders with 400", async () => {
+		await insertUser("20230001");
+		const params = new URLSearchParams();
+		for (const trigger of [
+			"TRIGGER:PT0S",
+			"TRIGGER:-PT30M",
+			"TRIGGER:-PT1H",
+			"TRIGGER:-PT12H",
+			"TRIGGER:-P1D",
+			"TRIGGER:-P2D",
+		]) {
+			params.append("reminders", trigger);
+		}
+
+		const res = await call(
+			"/settings/reminders",
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/x-www-form-urlencoded" },
+				body: params.toString(),
+			},
+			[await sessionCookie()],
+		);
+
+		expect(res.status).toBe(400);
+		expect(await res.text()).toContain("最多只能设置 5 条提醒");
+	});
+
+	it("rejects invalid trigger syntax with 400", async () => {
+		await insertUser("20230001");
+
+		const res = await call(
+			"/settings/reminders",
+			formBody({ reminders: "INVALID_TRIGGER" }),
+			[await sessionCookie()],
+		);
+
+		expect(res.status).toBe(400);
+		expect(await res.text()).toContain("提醒设置无效");
 	});
 });
 

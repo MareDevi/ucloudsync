@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS users (
 	ucloud_user_id TEXT,
 	ticktick_access_token TEXT,
 	ticktick_project_id TEXT,
+	ticktick_reminders TEXT,
 	last_sync_time INTEGER DEFAULT 0,
 	created_at INTEGER DEFAULT (strftime('%s', 'now')),
 	updated_at INTEGER DEFAULT (strftime('%s', 'now')),
@@ -62,6 +63,7 @@ CREATE TABLE IF NOT EXISTS synced_tasks (
 	projectId TEXT NOT NULL,
 	title TEXT,
 	due_date TEXT,
+	reminders TEXT,
 	source_status INTEGER DEFAULT 0,
 	ticktick_status INTEGER DEFAULT 0,
 	last_synced_at INTEGER DEFAULT (strftime('%s', 'now')),
@@ -102,6 +104,7 @@ async function insertUser(
 		ketangpai_uid: null,
 		ticktick_access_token: "ticktick-token",
 		ticktick_project_id: "project-1",
+		ticktick_reminders: null,
 		ucloud_enabled: 1,
 		ketangpai_enabled: 0,
 		ticktick_enabled: 1,
@@ -110,8 +113,8 @@ async function insertUser(
 	const user: UserRow = { ...defaults, ...overrides };
 
 	await env.DB.prepare(
-		`INSERT INTO users (id, ucloud_account, ucloud_password, ucloud_access_token, ucloud_refresh_token, ucloud_user_id, ketangpai_token, ketangpai_uid, ticktick_access_token, ticktick_project_id, ucloud_enabled, ketangpai_enabled, ticktick_enabled, last_sync_time)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO users (id, ucloud_account, ucloud_password, ucloud_access_token, ucloud_refresh_token, ucloud_user_id, ketangpai_token, ketangpai_uid, ticktick_access_token, ticktick_project_id, ticktick_reminders, ucloud_enabled, ketangpai_enabled, ticktick_enabled, last_sync_time)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 		.bind(
 			user.id,
@@ -124,6 +127,7 @@ async function insertUser(
 			user.ketangpai_uid,
 			user.ticktick_access_token,
 			user.ticktick_project_id,
+			user.ticktick_reminders ?? null,
 			user.ucloud_enabled,
 			user.ketangpai_enabled,
 			user.ticktick_enabled,
@@ -145,14 +149,15 @@ async function insertSyncedTask(
 		projectId: "project-1",
 		title: "[UCloud] 作业",
 		due_date: null,
+		reminders: null,
 		source_status: 0,
 		ticktick_status: 0,
 		...row,
 	};
 
 	await env.DB.prepare(
-		`INSERT INTO synced_tasks (source, activity_id, ticktick_task_id, user_id, projectId, title, due_date, source_status, ticktick_status)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO synced_tasks (source, activity_id, ticktick_task_id, user_id, projectId, title, due_date, reminders, source_status, ticktick_status)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 		.bind(
 			record.source,
@@ -162,6 +167,7 @@ async function insertSyncedTask(
 			record.projectId,
 			record.title,
 			record.due_date,
+			record.reminders ?? null,
 			record.source_status,
 			record.ticktick_status,
 		)
@@ -462,6 +468,90 @@ describe("UCloud reconciliation", () => {
 		expect(getUndoneList).toHaveBeenCalledTimes(1);
 		expect(getUndoneDetail).not.toHaveBeenCalled();
 	});
+
+	it("attaches custom multiple reminders when creating and updating UCloud tasks", async () => {
+		const customReminders = [
+			"TRIGGER:-P2D",
+			"TRIGGER:-P1D",
+			"TRIGGER:-PT12H",
+			"TRIGGER:-PT30M",
+			"TRIGGER:PT0S",
+		];
+		const user = await insertUser({
+			id: "u-reminders",
+			ticktick_reminders: JSON.stringify(customReminders),
+		});
+
+		mockProjectData([]);
+		const createTask = vi
+			.spyOn(TickTickClient.prototype, "createTask")
+			.mockResolvedValue({
+				id: "tt-rem-1",
+				projectId: "project-1",
+				title: "[UCloud] 作业1",
+			});
+		vi.spyOn(UcloudClient.prototype, "getUndoneList").mockResolvedValue(
+			ucloudUndoneData([ucloudItem("a1")]),
+		);
+		vi.spyOn(UcloudClient.prototype, "getUndoneDetail").mockResolvedValue(
+			ucloudDetail({ assignmentEndTime: "2026-01-01 10:00:00" }),
+		);
+
+		const firstRes = await newService().syncUser(user);
+		expect(firstRes.synced).toBe(1);
+		expect(createTask).toHaveBeenCalledWith(
+			expect.objectContaining({
+				dueDate: "2026-01-01T10:00:00+0800",
+				isAllDay: false,
+				reminders: customReminders,
+			}),
+		);
+
+		const storedAfterCreate = await getSyncedTask("ucloud", "a1", user.id);
+		expect(storedAfterCreate?.reminders).toBe(JSON.stringify(customReminders));
+
+		// Update user's custom reminders and verify the active TickTick task is updated.
+		const updatedReminders = ["TRIGGER:-P1D", "TRIGGER:-PT30M"];
+		const updatedUser: UserRow = {
+			...user,
+			ticktick_reminders: JSON.stringify(updatedReminders),
+		};
+		mockProjectData([
+			{ id: "tt-rem-1", projectId: "project-1", title: "[UCloud] 作业1" },
+		]);
+		const updateTask = vi
+			.spyOn(TickTickClient.prototype, "updateTask")
+			.mockResolvedValue({
+				id: "tt-rem-1",
+				projectId: "project-1",
+				title: "[UCloud] 作业1",
+			});
+
+		const secondRes = await newService().syncUser(updatedUser);
+		expect(secondRes.updated).toBe(1);
+		expect(updateTask).toHaveBeenCalledWith(
+			expect.objectContaining({
+				id: "tt-rem-1",
+				isAllDay: false,
+				reminders: updatedReminders,
+			}),
+		);
+
+		const storedAfterUpdate = await getSyncedTask("ucloud", "a1", user.id);
+		expect(storedAfterUpdate?.reminders).toBe(JSON.stringify(updatedReminders));
+
+		// Subsequent sync with unchanged reminders skips without calling getUndoneDetail.
+		const detailSpy = vi.spyOn(UcloudClient.prototype, "getUndoneDetail");
+		detailSpy.mockClear();
+		const thirdRes = await newService().syncUser(updatedUser);
+		expect(thirdRes).toEqual({
+			synced: 0,
+			updated: 0,
+			completed: 0,
+			skipped: 1,
+		});
+		expect(detailSpy).not.toHaveBeenCalled();
+	});
 });
 
 describe("UCloud auth", () => {
@@ -602,10 +692,16 @@ describe("Ketangpai pagination", () => {
 
 		const calls = createTask.mock.calls.map(([task]) => task);
 		expect(calls[0]).not.toHaveProperty("dueDate");
+		expect(calls[0]).not.toHaveProperty("reminders");
 		expect(calls[1]).toHaveProperty("dueDate");
+		expect(calls[1]).toMatchObject({
+			isAllDay: false,
+			reminders: ["TRIGGER:PT0S"],
+		});
 
 		const withoutDue = await getSyncedTask("ketangpai", "kp-1", user.id);
 		expect(withoutDue?.due_date).toBeNull();
+		expect(withoutDue?.reminders).toBeNull();
 	});
 
 	it("skips the completion check when the todo list exceeds 20 pages", async () => {
