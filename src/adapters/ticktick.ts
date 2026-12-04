@@ -7,6 +7,29 @@ import type {
 	TickTickUpdateTaskRequest,
 } from "../types/ticktick";
 
+export class TickTickApiError extends Error {
+	constructor(
+		message: string,
+		public readonly status: number,
+		public readonly responseBody?: string,
+	) {
+		super(message);
+		this.name = "TickTickApiError";
+	}
+
+	get isUnauthorized(): boolean {
+		return this.status === 401;
+	}
+
+	get isNotFound(): boolean {
+		return this.status === 404;
+	}
+
+	get isRetryable(): boolean {
+		return this.status === 429 || this.status >= 500;
+	}
+}
+
 export class TickTickClient {
 	private readonly baseURL = "https://api.dida365.com/open/v1";
 	private accessToken: string | null = null;
@@ -43,8 +66,10 @@ export class TickTickClient {
 
 		if (!response.ok) {
 			const text = await response.text();
-			throw new Error(
+			throw new TickTickApiError(
 				`TickTick API error: ${response.status} ${response.statusText} - ${text}`,
+				response.status,
+				text,
 			);
 		}
 
@@ -64,11 +89,20 @@ export class TickTickClient {
 	}
 
 	async getProject(projectId: string): Promise<TickTickProject> {
-		return this.request<TickTickProject>(`/project/${projectId}`);
+		return this.request<TickTickProject>(
+			`/project/${encodeURIComponent(projectId)}`,
+		);
 	}
 
 	async getProjectWithData(projectId: string): Promise<TickTickProjectData> {
-		return this.request<TickTickProjectData>(`/project/${projectId}/data`);
+		const data = await this.request<TickTickProjectData>(
+			`/project/${encodeURIComponent(projectId)}/data`,
+		);
+		return {
+			...data,
+			tasks: data.tasks ?? [],
+			columns: data.columns ?? [],
+		};
 	}
 
 	async createTask(task: TickTickCreateTaskRequest): Promise<TickTickTask> {
@@ -86,15 +120,21 @@ export class TickTickClient {
 	}
 
 	async completeTask(projectId: string, taskId: string): Promise<void> {
-		await this.request<void>(`/project/${projectId}/task/${taskId}/complete`, {
-			method: "POST",
-		});
+		await this.request<void>(
+			`/project/${encodeURIComponent(projectId)}/task/${encodeURIComponent(taskId)}/complete`,
+			{
+				method: "POST",
+			},
+		);
 	}
 
 	async deleteTask(projectId: string, taskId: string): Promise<void> {
-		await this.request<void>(`/project/${projectId}/task/${taskId}`, {
-			method: "DELETE",
-		});
+		await this.request<void>(
+			`/project/${encodeURIComponent(projectId)}/task/${encodeURIComponent(taskId)}`,
+			{
+				method: "DELETE",
+			},
+		);
 	}
 
 	static async getAccessToken(
@@ -133,7 +173,11 @@ export class TickTickClient {
  * Format a Date to TickTick's expected format using Beijing Time (UTC+8).
  * yyyy-MM-dd'T'HH:mm:ssZ
  */
-export function formatTickTickDate(date: Date): TickTickDateTime {
+export function formatTickTickDate(
+	date: Date | null | undefined,
+): TickTickDateTime | undefined {
+	if (!date || Number.isNaN(date.getTime())) return undefined;
+
 	const pad = (n: number) => n.toString().padStart(2, "0");
 
 	// Since Cloudflare Workers environment is UTC, we add 8 hours to get Beijing Time.

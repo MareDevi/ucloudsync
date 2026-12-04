@@ -1,11 +1,19 @@
 import type { UserInfo } from "@byrdocs/bupt-auth";
 import { login, refresh } from "@byrdocs/bupt-auth";
 import type {
+	UcloudApiResponse,
 	UcloudUndoneData,
 	UcloudUndoneDetailData,
 	UcloudUndoneDetailResponse,
 	UcloudUndoneResponse,
 } from "../types/ucloud";
+
+export class UcloudAuthError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "UcloudAuthError";
+	}
+}
 
 export interface RequestOptions extends RequestInit {
 	headers?: HeadersInit;
@@ -51,7 +59,7 @@ export class UcloudClient {
 		const response = await fetch(`${this.baseURL}${endpoint}`, config);
 
 		if (response.status === 401) {
-			throw new Error("UCloud token expired or unauthorized");
+			throw new UcloudAuthError("UCloud token expired or unauthorized");
 		}
 
 		if (!response.ok) {
@@ -62,20 +70,43 @@ export class UcloudClient {
 		return response;
 	}
 
+	private static unwrapResponse<T>(data: UcloudApiResponse<T>): T {
+		if (
+			data.code === 401 ||
+			(data.success === false &&
+				/未授权|token|expired|过期|登录/i.test(data.msg || ""))
+		) {
+			throw new UcloudAuthError(
+				data.msg || "UCloud token expired or unauthorized",
+			);
+		}
+		if (
+			data.success === false ||
+			(typeof data.code === "number" && data.code !== 200) ||
+			!data.data
+		) {
+			throw new Error(
+				`UCloud business error (${data.code}): ${data.msg || "empty data"}`,
+			);
+		}
+		return data.data;
+	}
+
 	async getUndoneList(userId: string): Promise<UcloudUndoneData> {
 		const response = await this.request(
-			`/site/student/undone?userId=${userId}`,
+			`/site/student/undone?userId=${encodeURIComponent(userId)}`,
 		);
 		const data = (await response.json()) as UcloudUndoneResponse;
-		return data.data;
+		const undoneData = UcloudClient.unwrapResponse(data);
+		return { ...undoneData, undoneList: undoneData.undoneList ?? [] };
 	}
 
 	async getUndoneDetail(activityId: string): Promise<UcloudUndoneDetailData> {
 		const response = await this.request(
-			`/work/detail?assignmentId=${activityId}`,
+			`/work/detail?assignmentId=${encodeURIComponent(activityId)}`,
 		);
 		const data = (await response.json()) as UcloudUndoneDetailResponse;
-		return data.data;
+		return UcloudClient.unwrapResponse(data);
 	}
 
 	static async login(account: string, password: string): Promise<UserInfo> {
